@@ -1,0 +1,5 @@
+/* Reserve the top 16 KiB of striped SRAM for the combined UI/BT stack. */
+MEMORY
+{
+    RAM(rwx) : ORIGIN = RAM_ORIGIN, LENGTH = RAM_LENGTH - 16K
+}

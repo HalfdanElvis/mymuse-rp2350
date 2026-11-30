@@ -273,7 +273,10 @@ impl App {
         measure: &M,
     ) -> Frame<'_> {
         let (level, selected_index, scroll_offset) = self.nav.current().clone();
-        let title = level_title(&level);
+        let title = match (&level, &self.nav.bluetooth) {
+            (Level::Bluetooth, Some(menu)) => menu.title(),
+            _ => level_title(&level),
+        };
 
         // Reset header scroll when the title changes.
         if self.last_header_title.as_deref() != Some(title.as_str()) {
@@ -338,7 +341,7 @@ impl App {
             artist_scroll_elapsed: now_elapsed,
             is_reversing: self.nav.settings.pingpong_scroll,
             is_paused: audio.is_paused || audio.is_empty,
-            is_settings,
+            is_settings: is_settings || matches!(level, Level::Bluetooth),
             option_values: option_values.as_deref(),
             line_height_ratio: self.line_height_ratio,
             pane_art_progress: pane_progress,

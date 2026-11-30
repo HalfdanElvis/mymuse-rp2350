@@ -2,6 +2,7 @@
 extern crate alloc;
 
 pub mod app;
+pub mod bluetooth;
 pub mod cache;
 pub mod draw;
 pub mod library;

@@ -16,6 +16,7 @@ use fontdue::Font;
 use image::{Rgba, RgbaImage};
 
 use mymuse_core::app::{App, ArtContext, AudioState, InputAction, PlaybackIntent};
+use mymuse_core::bluetooth::{BluetoothCommand, BluetoothEvent};
 use mymuse_core::draw::DrawCmd;
 use mymuse_core::library::{AlbumArt, HANDLED_EXTENSIONS, parse_id3_size, parse_id3_tag};
 use mymuse_core::nav::NavState;
@@ -680,7 +681,8 @@ fn main() {
     sort_library_tracks(&mut library);
     println!("Library: {} artists", library.len());
 
-    let nav = NavState::new(library);
+    let mut nav = NavState::new(library);
+    nav.enable_bluetooth();
     let mut app = App::new(nav, Box::new(MockSystemInfo::new()), 1.16, 0);
 
     for (key, art) in art_cache_pre {
@@ -708,6 +710,23 @@ fn main() {
             audio.execute(intent);
             // CRITICAL: Update state immediately so tick() sees the new track
             audio_state = audio.state();
+        }
+
+        if let Some(command) = app.nav.take_bluetooth_command() {
+            println!("Simulated Bluetooth: {command:?}");
+            let event = match command {
+                BluetoothCommand::Scan => {
+                    app.nav.update_bluetooth(BluetoothEvent::Device(
+                        [0, 0, 0, 0, 0, 1],
+                        "Simulated headphones".into(),
+                    ));
+                    BluetoothEvent::ScanComplete
+                }
+                BluetoothCommand::Connect(_) => BluetoothEvent::Connected,
+                BluetoothCommand::SetTone(enabled) => BluetoothEvent::ToneChanged(enabled),
+                BluetoothCommand::Disconnect => BluetoothEvent::Disconnected,
+            };
+            app.nav.update_bluetooth(event);
         }
 
         // 2. Tick (only ONE tick!)

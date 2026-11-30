@@ -22,6 +22,7 @@ pub fn level_title(level: &Level) -> String {
         Level::TracksOf(a, al) => format!("{} - {}", a, al),
         Level::AllAlbums => "Albums".into(),
         Level::AllSongs => "Songs".into(),
+        Level::Bluetooth => "Bluetooth".into(),
         Level::Settings => "Settings".into(),
     }
 }

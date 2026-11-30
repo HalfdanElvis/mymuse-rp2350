@@ -3,6 +3,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec; // for the vec![] macro
 
+use crate::bluetooth::{BluetoothCommand, BluetoothEvent, BluetoothMenu};
 use crate::library::{Library, Track};
 use crate::settings::Settings;
 
@@ -15,11 +16,14 @@ pub enum Level {
     AllAlbums,
     AllSongs,
     Settings,
+    Bluetooth,
 }
 
 pub struct NavState {
     pub library: Library,
     pub settings: Settings,
+    pub bluetooth: Option<BluetoothMenu>,
+    pending_bluetooth: Option<BluetoothCommand>,
     pub level_stack: Vec<(Level, usize, usize)>,
 
     all_albums_list: Vec<(String, String)>,
@@ -32,6 +36,8 @@ impl NavState {
         let mut state = Self {
             library,
             settings: Settings::new(),
+            bluetooth: None,
+            pending_bluetooth: None,
             level_stack: vec![(Level::Root, 0, 0)],
             all_albums_list: Vec::new(),
             all_songs_cache: Vec::new(),
@@ -63,7 +69,7 @@ impl NavState {
                 .all_songs_cache
                 .get(content_idx?)
                 .map(|t| (t.artist.clone(), t.album.clone())),
-            Level::Root | Level::Artists | Level::Settings => None,
+            Level::Root | Level::Artists | Level::Settings | Level::Bluetooth => None,
         }
     }
 
@@ -127,7 +133,18 @@ impl NavState {
                 .iter()
                 .map(|t| t.title.clone())
                 .collect(),
-            Level::Settings => self.settings.items(),
+            Level::Settings => {
+                let mut items = self.settings.items();
+                if self.bluetooth.is_some() {
+                    items.push("Bluetooth".into());
+                }
+                items
+            }
+            Level::Bluetooth => self
+                .bluetooth
+                .as_ref()
+                .map(BluetoothMenu::items)
+                .unwrap_or_default(),
         };
         if !matches!(level, Level::Root) {
             items.insert(0, "Back".into());
@@ -196,8 +213,20 @@ impl NavState {
                 false
             }
             Level::AllSongs => true,
+            Level::Bluetooth => {
+                self.pending_bluetooth = self.bluetooth.as_mut()?.select(content_idx);
+                if self.pending_bluetooth.is_some() {
+                    self.level_stack.last_mut().unwrap().1 = 0;
+                    self.level_stack.last_mut().unwrap().2 = 0;
+                }
+                false
+            }
             Level::Settings => {
-                self.settings.cycle(content_idx);
+                if content_idx == self.settings.count() && self.bluetooth.is_some() {
+                    self.level_stack.push((Level::Bluetooth, 0, 0));
+                } else {
+                    self.settings.cycle(content_idx);
+                }
                 false
             }
         };
@@ -237,6 +266,28 @@ impl NavState {
             true
         } else {
             false
+        }
+    }
+
+    pub fn enable_bluetooth(&mut self) {
+        self.bluetooth.get_or_insert_with(BluetoothMenu::default);
+        self.rebuild_items_cache();
+    }
+
+    pub fn take_bluetooth_command(&mut self) -> Option<BluetoothCommand> {
+        self.pending_bluetooth.take()
+    }
+
+    pub fn update_bluetooth(&mut self, event: BluetoothEvent) {
+        if let Some(menu) = &mut self.bluetooth {
+            menu.update(event);
+        }
+        if matches!(self.current().0, Level::Bluetooth) {
+            self.rebuild_items_cache();
+            let last_item = self.items_cache.len().saturating_sub(1);
+            let (_, selected, offset) = self.level_stack.last_mut().unwrap();
+            *selected = (*selected).min(last_item);
+            *offset = (*offset).min(*selected);
         }
     }
 

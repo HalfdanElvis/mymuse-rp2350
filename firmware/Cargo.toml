@@ -30,7 +30,6 @@ embedded-alloc = "0.7"
 rp235x-hal = { version = "0.3", features = [
     "rt",
     "critical-section-impl",
-    "binary-info",
 ] }
 
 panic-halt = "1.0.0"
@@ -40,3 +39,9 @@ usbd-serial = "0.2"
 critical-section = "1.2"
 
 
+
+[features]
+bluetooth = []
+
+[lib]
+path = "src/sdk_lib.rs"
