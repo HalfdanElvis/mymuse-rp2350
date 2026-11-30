@@ -53,6 +53,7 @@ use rp235x_hal::spi::Spi;
 use mymuse_core::app::App;
 use mymuse_core::app::ArtContext;
 use mymuse_core::draw::DrawCmd;
+#[cfg(not(feature = "bluetooth"))]
 use mymuse_core::library::HANDLED_EXTENSIONS;
 use mymuse_core::nav::NavState;
 use mymuse_core::system::MockSystemInfo;
@@ -60,7 +61,9 @@ use mymuse_core::system::MockSystemInfo;
 use self::storage::{DummyTimeSource, SdStorage};
 use embedded_sdmmc::SdCard;
 
-use mymuse_hal::{AudioOutput, Display, InputSource, Storage};
+#[cfg(not(feature = "bluetooth"))]
+use mymuse_hal::AudioOutput;
+use mymuse_hal::{Display, InputSource, Storage};
 
 #[global_allocator]
 static HEAP: Heap = Heap::empty();
@@ -474,7 +477,7 @@ fn main() -> ! {
     let sd_spi: Spi<_, _, _, 8> = Spi::new(pac.SPI1, (sd_mosi, sd_miso, sd_sck)).init(
         &mut pac.RESETS,
         peripheral_hz,
-        1_000_000u32.Hz(),
+        400_000u32.Hz(),
         MODE_0,
     );
 
@@ -482,12 +485,23 @@ fn main() -> ! {
 
     let sd_card = SdCard::new(sd_spi_device, sd_timer);
 
+    if sd_card.get_card_type().is_some() {
+        // Initialize at the identification clock, then raise the bus speed
+        // for bulk reads. Stereo WAV alone needs 176,400 bytes per second.
+        let actual = sd_card.spi(|device| {
+            device
+                .bus_mut()
+                .set_baudrate(peripheral_hz, 8_000_000u32.Hz())
+        });
+        info!("SD SPI clock: {} Hz", actual.to_Hz());
+    }
     let mut storage = SdStorage::new(sd_card, DummyTimeSource);
 
     info!("SD Card initialized.");
     info!("MyMuse booting!");
 
     // --- 3. App Setup ---
+    #[cfg(not(feature = "bluetooth"))]
     let mut audio = stubs::StubAudio;
 
     let mut input = stubs::Dpad::new(pin_up, pin_down, pin_left, pin_right, pin_mid);
@@ -497,7 +511,7 @@ fn main() -> ! {
     // Scan SD card for audio files
     info!("Scanning SD card for files...");
 
-    let files_result = storage.list_files(&HANDLED_EXTENSIONS);
+    let files_result = storage.list_files(playback_extensions());
 
     let files = match files_result {
         Ok(f) => {
@@ -569,11 +583,14 @@ fn main() -> ! {
     }
 
     let boot_ms = now_ms(&sd_timer);
+    #[cfg(feature = "bluetooth")]
+    let mut audio = wav_playback::WavPlayback::new(&storage);
     let mut app = App::new(nav, Box::new(MockSystemInfo::new()), 1.16, boot_ms);
 
     info!("entering main loop");
 
     // --- 4. Main Loop ---
+    #[cfg(feature = "bluetooth")]
     let mut tick = 0u32;
     let mut last_render_ms = 0;
 
@@ -588,13 +605,26 @@ fn main() -> ! {
         });
 
         let now = now_ms(&sd_timer);
+        #[cfg(feature = "bluetooth")]
+        if let Err(error) = audio.refill() {
+            audio.stop();
+            app.now_playing = None;
+            info!("Playback: {}", error);
+        }
         let mut audio_state = audio.state();
 
         let mut needs_redraw = false;
 
         while let Some(action) = input.poll(now) {
             if let Some(intent) = app.handle_input(action, now, audio_state) {
+                #[cfg(not(feature = "bluetooth"))]
                 audio.execute(intent);
+                #[cfg(feature = "bluetooth")]
+                if let Err(error) = audio.execute(intent) {
+                    audio.stop();
+                    app.now_playing = None;
+                    info!("Playback: {}", error);
+                }
                 audio_state = audio.state();
             }
 
@@ -607,7 +637,14 @@ fn main() -> ! {
         }
 
         if let Some(intent) = app.tick(now, audio_state) {
+            #[cfg(not(feature = "bluetooth"))]
             audio.execute(intent);
+            #[cfg(feature = "bluetooth")]
+            if let Err(error) = audio.execute(intent) {
+                audio.stop();
+                app.now_playing = None;
+                info!("Playback: {}", error);
+            }
             audio_state = audio.state();
             needs_redraw = true;
         }
@@ -629,10 +666,17 @@ fn main() -> ! {
             last_render_ms = now;
         }
 
-        tick += 1;
+        #[cfg(feature = "bluetooth")]
+        {
+            tick = tick.wrapping_add(1);
+        }
 
-        if tick % 30 == 0 {
-            info!("alive! tick {}", tick);
+        #[cfg(feature = "bluetooth")]
+        if tick % 100 == 0 {
+            let missing_frames = audio.take_underruns();
+            if missing_frames != 0 {
+                info!("Playback buffer underrun: {} frames", missing_frames);
+            }
         }
 
         delay.delay_ms(10);
@@ -655,3 +699,18 @@ use sdk_bluetooth::*;
 extern "C" fn mymuse_main() -> ! {
     main()
 }
+
+fn playback_extensions() -> &'static [&'static str] {
+    #[cfg(feature = "bluetooth")]
+    {
+        &["wav"]
+    }
+    #[cfg(not(feature = "bluetooth"))]
+    {
+        &HANDLED_EXTENSIONS
+    }
+}
+
+#[cfg(feature = "bluetooth")]
+#[path = "wav_playback.rs"]
+mod wav_playback;

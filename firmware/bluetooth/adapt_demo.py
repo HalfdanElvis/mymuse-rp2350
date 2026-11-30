@@ -46,14 +46,20 @@ replace_once(
     r"\1",
 )
 replace_once(r'#include "mods/mod.h"', "")
+# Match the supported SD format during A2DP negotiation.
+replace_once(r" \| \(AVDTP_SBC_48000 << 4\)", "")
 for case, event in (
-    ("STREAM_STARTED", "queue_event(4, 1);"),
-    ("STREAM_SUSPENDED", "queue_event(4, 0);"),
-    ("SIGNALING_CONNECTION_RELEASED", "queue_event(5, 0);"),
-    ("COMMAND_REJECTED", "queue_event(6, ERROR_CODE_COMMAND_DISALLOWED);"),
+    ("STREAM_STARTED", "stream_running = true; if (!pcm_mode) queue_event(4, 1);"),
+    ("STREAM_SUSPENDED", "stream_running = false; if (!pcm_mode) queue_event(4, 0);"),
+    ("SIGNALING_CONNECTION_RELEASED", "stream_running = false; pcm_reset(); queue_event(5, 0);"),
+    ("COMMAND_REJECTED", "if (pcm_mode) pcm_failed = true; queue_event(6, ERROR_CODE_COMMAND_DISALLOWED);"),
 ):
     if case == "COMMAND_REJECTED" and f"case A2DP_SUBEVENT_{case}:" not in demo:
         continue
     replace_once(rf"(case A2DP_SUBEVENT_{case}:)", rf"\1\n            {event}")
 
+replace_once(
+    r"(static void produce_audio\(int16_t \* pcm_buffer, int num_samples\)\{)",
+    r"\1\n    if (pcm_mode) { produce_pcm(pcm_buffer, num_samples); return; }",
+)
 output.write_text(demo)

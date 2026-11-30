@@ -46,6 +46,42 @@ static void queue_device(const uint8_t *packet) {
     push_event(event);
 }
 
+// Only the main loop reads SD. BTstack's callback drains already buffered PCM.
+static uint8_t pcm_ring[32768];
+static size_t pcm_read, pcm_used;
+static uint32_t pcm_consumed, pcm_underruns;
+static bool pcm_input_complete;
+static bool pcm_mode, pcm_paused, pcm_active, pcm_failed, stream_running;
+static bool bluetooth_initialized;
+
+static void pcm_reset(void) {
+    pcm_mode = false;
+    pcm_active = false;
+    pcm_failed = false;
+    pcm_paused = false;
+    pcm_read = 0;
+    pcm_used = 0;
+    pcm_consumed = 0;
+    pcm_underruns = 0;
+    pcm_input_complete = false;
+}
+
+static void produce_pcm(int16_t *samples, int frames) {
+    uint8_t *output = (uint8_t *)samples;
+    size_t bytes = (size_t)frames * 4;
+    size_t count = pcm_paused ? 0 : MIN(bytes, pcm_used);
+    if (!pcm_paused && !pcm_input_complete && count < bytes) {
+        pcm_underruns += (uint32_t)((bytes - count) / 4);
+    }
+    size_t first = MIN(count, sizeof(pcm_ring) - pcm_read);
+    memcpy(output, pcm_ring + pcm_read, first);
+    memcpy(output + first, pcm_ring, count - first);
+    memset(output + count, 0, bytes - count);
+    pcm_read = (pcm_read + count) % sizeof(pcm_ring);
+    pcm_used -= count;
+    pcm_consumed += count;
+}
+
 #include "mymuse_a2dp.c"
 
 extern _Noreturn void mymuse_main(void);
@@ -74,7 +110,8 @@ bool mymuse_bt_init(void) {
         gap_set_local_name("MyMuse");
     }
     cyw43_arch_lwip_end();
-    return status == 0;
+    bluetooth_initialized = status == 0;
+    return bluetooth_initialized;
 }
 
 uint8_t mymuse_bt_command(uint8_t kind, const uint8_t *address) {
@@ -91,9 +128,18 @@ uint8_t mymuse_bt_command(uint8_t kind, const uint8_t *address) {
             status = a2dp_source_establish_stream(device_addr, &media_tracker.a2dp_cid);
             break;
         case 3:
-            status = a2dp_source_start_stream(media_tracker.a2dp_cid, media_tracker.local_seid);
+            if (pcm_active) break;
+            if (pcm_mode && stream_running) {
+                pcm_reset();
+                status = ERROR_CODE_SUCCESS;
+                queue_event(4, 1);
+            } else {
+                pcm_reset();
+                status = a2dp_source_start_stream(media_tracker.a2dp_cid, media_tracker.local_seid);
+            }
             break;
         case 4:
+            if (pcm_mode) break;
             status = a2dp_source_pause_stream(media_tracker.a2dp_cid, media_tracker.local_seid);
             break;
         case 5:
@@ -115,4 +161,102 @@ bool mymuse_bt_event(menu_event *event) {
     }
     cyw43_arch_lwip_end();
     return available;
+}
+
+uint32_t mymuse_pcm_rate(void) {
+    if (!bluetooth_initialized) return 0;
+    cyw43_arch_lwip_begin();
+    uint32_t rate = media_tracker.stream_opened ? current_sample_rate : 0;
+    cyw43_arch_lwip_end();
+    return rate;
+}
+
+bool mymuse_pcm_prepare(void) {
+    cyw43_arch_lwip_begin();
+    bool connected = media_tracker.stream_opened;
+    if (connected) {
+        pcm_reset();
+        pcm_mode = true;
+        pcm_active = true;
+        if (stream_running) queue_event(4, 0);
+    }
+    cyw43_arch_lwip_end();
+    return connected;
+}
+
+bool mymuse_pcm_start(void) {
+    cyw43_arch_lwip_begin();
+    bool success = pcm_mode && media_tracker.stream_opened;
+    if (success && !stream_running) {
+        success = a2dp_source_start_stream(media_tracker.a2dp_cid, media_tracker.local_seid)
+            == ERROR_CODE_SUCCESS;
+    }
+    cyw43_arch_lwip_end();
+    return success;
+}
+
+void mymuse_pcm_pause(bool pause) {
+    cyw43_arch_lwip_begin();
+    pcm_paused = pause;
+    cyw43_arch_lwip_end();
+}
+
+void mymuse_pcm_flush(void) {
+    cyw43_arch_lwip_begin();
+    pcm_read = pcm_used = pcm_consumed = pcm_underruns = 0;
+    pcm_input_complete = false;
+    pcm_paused = true;
+    cyw43_arch_lwip_end();
+}
+
+size_t mymuse_pcm_space(void) {
+    cyw43_arch_lwip_begin();
+    size_t space = sizeof(pcm_ring) - pcm_used;
+    cyw43_arch_lwip_end();
+    return space;
+}
+
+bool mymuse_pcm_write(const uint8_t *data, size_t size, bool last) {
+    cyw43_arch_lwip_begin();
+    bool success = pcm_mode && size <= sizeof(pcm_ring) - pcm_used;
+    if (success) {
+        size_t offset = (pcm_read + pcm_used) % sizeof(pcm_ring);
+        size_t first = MIN(size, sizeof(pcm_ring) - offset);
+        memcpy(pcm_ring + offset, data, first);
+        memcpy(pcm_ring, data + first, size - first);
+        pcm_used += size;
+        pcm_input_complete = last;
+    }
+    cyw43_arch_lwip_end();
+    return success;
+}
+
+uint32_t mymuse_pcm_position(void) {
+    cyw43_arch_lwip_begin();
+    uint32_t consumed = pcm_consumed;
+    cyw43_arch_lwip_end();
+    return consumed;
+}
+
+void mymuse_pcm_finish(void) {
+    cyw43_arch_lwip_begin();
+    pcm_active = false;
+    pcm_paused = true;
+    cyw43_arch_lwip_end();
+}
+
+bool mymuse_pcm_failed(void) {
+    cyw43_arch_lwip_begin();
+    bool failed = pcm_failed;
+    cyw43_arch_lwip_end();
+    return failed;
+}
+
+uint32_t mymuse_pcm_take_underruns(void) {
+    if (!bluetooth_initialized) return 0;
+    cyw43_arch_lwip_begin();
+    uint32_t missing = pcm_underruns;
+    pcm_underruns = 0;
+    cyw43_arch_lwip_end();
+    return missing;
 }

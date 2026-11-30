@@ -38,6 +38,48 @@ where
     }
 }
 
+#[cfg(feature = "bluetooth")]
+pub struct PlaybackFile<'a, D: BlockDevice, T: TimeSource> {
+    file: File<'a, D, T, MAX_OPEN_DIRS, MAX_OPEN_FILES, MAX_OPEN_VOLUMES>,
+    // Drop the file before closing its volume.
+    _volume: embedded_sdmmc::Volume<'a, D, T, MAX_OPEN_DIRS, MAX_OPEN_FILES, MAX_OPEN_VOLUMES>,
+}
+
+#[cfg(feature = "bluetooth")]
+impl<D: BlockDevice, T: TimeSource> PlaybackFile<'_, D, T> {
+    pub fn read(&self, bytes: &mut [u8]) -> Result<usize, ()> {
+        self.file.read(bytes).map_err(|_| ())
+    }
+
+    pub fn seek(&self, offset: u32) -> Result<(), ()> {
+        self.file.seek_from_start(offset).map_err(|_| ())
+    }
+
+    pub fn len(&self) -> u32 {
+        self.file.length()
+    }
+}
+
+#[cfg(feature = "bluetooth")]
+impl<D: BlockDevice, T: TimeSource> SdStorage<D, T> {
+    pub fn open_playback(&self, path: &str) -> Result<PlaybackFile<'_, D, T>, ()> {
+        let volume = self.volume_mgr.open_volume(VolumeIdx(0)).map_err(|_| ())?;
+        let root = volume.open_root_dir().map_err(|_| ())?;
+        let parts = split_path(path);
+        let (parent_parts, filename) = parts.split_at(parts.len().checked_sub(1).ok_or(())?);
+        let file = if parent_parts.is_empty() {
+            open_read_file(&root, filename[0]).map_err(|_| ())?
+        } else {
+            let parent = open_dir_path(&root, parent_parts).map_err(|_| ())?;
+            open_read_file(&parent, filename[0]).map_err(|_| ())?
+        };
+        Ok(PlaybackFile {
+            file,
+            _volume: volume,
+        })
+    }
+}
+
 impl<D, T> Storage for SdStorage<D, T>
 where
     D: BlockDevice,
