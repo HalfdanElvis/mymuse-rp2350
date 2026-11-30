@@ -63,7 +63,9 @@ use embedded_sdmmc::SdCard;
 
 #[cfg(not(feature = "bluetooth"))]
 use mymuse_hal::AudioOutput;
-use mymuse_hal::{Display, InputSource, Storage};
+#[cfg(not(feature = "bluetooth"))]
+use mymuse_hal::InputSource;
+use mymuse_hal::{Display, Storage};
 
 #[global_allocator]
 static HEAP: Heap = Heap::empty();
@@ -504,6 +506,7 @@ fn main() -> ! {
     #[cfg(not(feature = "bluetooth"))]
     let mut audio = stubs::StubAudio;
 
+    #[cfg(not(feature = "bluetooth"))]
     let mut input = stubs::Dpad::new(pin_up, pin_down, pin_left, pin_right, pin_mid);
 
     let _decoder = stubs::StubDecoder;
@@ -593,6 +596,10 @@ fn main() -> ! {
     #[cfg(feature = "bluetooth")]
     let mut tick = 0u32;
     let mut last_render_ms = 0;
+    #[cfg(feature = "bluetooth")]
+    let _input_pins = (pin_up, pin_down, pin_left, pin_right, pin_mid);
+    #[cfg(feature = "bluetooth")]
+    buffered_dpad::start().expect("D-pad sampler could not start");
 
     loop {
         #[cfg(not(feature = "bluetooth"))]
@@ -615,8 +622,13 @@ fn main() -> ! {
 
         let mut needs_redraw = false;
 
-        while let Some(action) = input.poll(now) {
-            if let Some(intent) = app.handle_input(action, now, audio_state) {
+        #[cfg(not(feature = "bluetooth"))]
+        let mut next_input = || input.poll(now).map(|action| (action, now));
+        #[cfg(feature = "bluetooth")]
+        let next_input = buffered_dpad::pop;
+
+        while let Some((action, sampled_ms)) = next_input() {
+            if let Some(intent) = app.handle_input(action, sampled_ms, audio_state) {
                 #[cfg(not(feature = "bluetooth"))]
                 audio.execute(intent);
                 #[cfg(feature = "bluetooth")]
@@ -714,3 +726,7 @@ fn playback_extensions() -> &'static [&'static str] {
 #[cfg(feature = "bluetooth")]
 #[path = "wav_playback.rs"]
 mod wav_playback;
+
+#[cfg(feature = "bluetooth")]
+#[path = "buffered_dpad.rs"]
+mod buffered_dpad;

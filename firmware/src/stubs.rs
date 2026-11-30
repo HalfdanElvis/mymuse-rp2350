@@ -15,7 +15,7 @@ use mymuse_hal::{ArtDecoder, AudioOutput, Display, InputSource, Storage};
 // D-pad input
 // ---------------------------------------------------------------------------
 
-const DEBOUNCE_MS: u64 = 20;
+const DEBOUNCE_MS: u64 = 12;
 const SELECT_HOLD_MS: u64 = 500;
 
 #[derive(Default)]
@@ -46,6 +46,45 @@ pub struct Dpad<U, D, L, R, M> {
     right: R,
     mid: M,
 
+    state: DpadState,
+}
+
+impl<U, D, L, R, M> Dpad<U, D, L, R, M> {
+    pub fn new(up: U, down: D, left: L, right: R, mid: M) -> Self {
+        Self {
+            up,
+            down,
+            left,
+            right,
+            mid,
+            state: DpadState::default(),
+        }
+    }
+}
+
+impl<U: InputPin, D: InputPin, L: InputPin, R: InputPin, M: InputPin> InputSource
+    for Dpad<U, D, L, R, M>
+{
+    fn poll(&mut self, now_ms: u64) -> Option<InputAction> {
+        if let Some(action) = self.state.pop() {
+            return Some(action);
+        }
+        self.state.sample(
+            [
+                self.up.is_low().unwrap_or(false),
+                self.down.is_low().unwrap_or(false),
+                self.left.is_low().unwrap_or(false),
+                self.right.is_low().unwrap_or(false),
+                self.mid.is_low().unwrap_or(false),
+            ],
+            now_ms,
+        );
+        self.state.pop()
+    }
+}
+
+#[derive(Default)]
+pub struct DpadState {
     up_state: ButtonState,
     down_state: ButtonState,
     left_state: ButtonState,
@@ -55,61 +94,17 @@ pub struct Dpad<U, D, L, R, M> {
     pending: [Option<InputAction>; 5],
 }
 
-impl<U, D, L, R, M> Dpad<U, D, L, R, M>
-where
-    U: InputPin,
-    D: InputPin,
-    L: InputPin,
-    R: InputPin,
-    M: InputPin,
-{
-    pub fn new(up: U, down: D, left: L, right: R, mid: M) -> Self {
-        Self {
-            up,
-            down,
-            left,
-            right,
-            mid,
-            up_state: ButtonState::default(),
-            down_state: ButtonState::default(),
-            left_state: ButtonState::default(),
-            right_state: ButtonState::default(),
-            mid_state: ButtonState::default(),
-            mid_started_ms: None,
-            pending: [None; 5],
-        }
+impl DpadState {
+    pub fn pop(&mut self) -> Option<InputAction> {
+        self.pending.iter_mut().find_map(Option::take)
     }
-}
 
-impl<U, D, L, R, M> InputSource for Dpad<U, D, L, R, M>
-where
-    U: InputPin,
-    D: InputPin,
-    L: InputPin,
-    R: InputPin,
-    M: InputPin,
-{
-    fn poll(&mut self, now_ms: u64) -> Option<InputAction> {
-        if let Some(action) = self.pending.iter_mut().find_map(Option::take) {
-            return Some(action);
-        }
-
-        // Buttons are wired active-low with pull-up inputs.
-        let up = self
-            .up_state
-            .update(self.up.is_low().unwrap_or(false), now_ms);
-        let down = self
-            .down_state
-            .update(self.down.is_low().unwrap_or(false), now_ms);
-        let left = self
-            .left_state
-            .update(self.left.is_low().unwrap_or(false), now_ms);
-        let right = self
-            .right_state
-            .update(self.right.is_low().unwrap_or(false), now_ms);
-        let mid = self
-            .mid_state
-            .update(self.mid.is_low().unwrap_or(false), now_ms);
+    pub fn sample(&mut self, [up, down, left, right, mid]: [bool; 5], now_ms: u64) {
+        let up = self.up_state.update(up, now_ms);
+        let down = self.down_state.update(down, now_ms);
+        let left = self.left_state.update(left, now_ms);
+        let right = self.right_state.update(right, now_ms);
+        let mid = self.mid_state.update(mid, now_ms);
 
         if mid == Some(true) {
             self.mid_started_ms = Some(self.mid_state.changed_ms);
@@ -149,7 +144,6 @@ where
             right.map(|pressed| seek(pressed, 1)),
             center_action,
         ];
-        self.pending.iter_mut().find_map(Option::take)
     }
 }
 

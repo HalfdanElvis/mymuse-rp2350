@@ -260,3 +260,17 @@ uint32_t mymuse_pcm_take_underruns(void) {
     cyw43_arch_lwip_end();
     return missing;
 }
+
+extern void mymuse_dpad_sample(uint32_t pressed, uint64_t now_ms);
+
+static bool sample_dpad(struct repeating_timer *timer) {
+    (void)timer;
+    // Active-low D-pad on GPIO 0 through 4, configured by the Rust player.
+    mymuse_dpad_sample(~gpio_get_all() & 0x1fu, time_us_64() / 1000);
+    return true;
+}
+
+bool mymuse_dpad_start(void) {
+    static struct repeating_timer timer;
+    return add_repeating_timer_ms(-2, sample_dpad, NULL, &timer);
+}
