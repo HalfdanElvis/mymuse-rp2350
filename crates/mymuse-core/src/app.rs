@@ -491,6 +491,7 @@ impl App {
                 return Some(self.play_track_from_queue(track, queue, prev_idx, now_ms));
             }
         }
+        self.now_playing.as_ref()?;
         Some(PlaybackIntent::SeekTo(0.0))
     }
 
@@ -541,10 +542,10 @@ impl App {
         now_ms: u64,
         audio: &AudioState,
     ) -> Option<PlaybackIntent> {
-        let hold = self.seek_hold.take()?;
-        if hold.direction != direction {
+        if self.seek_hold.as_ref()?.direction != direction {
             return None;
         }
+        let hold = self.seek_hold.take()?;
         let held_for = now_ms.saturating_sub(hold.started_ms);
         if held_for < SEEK_HOLD_THRESHOLD_MS {
             if direction > 0 {
@@ -688,11 +689,31 @@ mod tests {
     }
 
     #[test]
-    fn back_from_artists_returns_to_root() {
+    fn selecting_back_restores_parent_selection() {
         let mut app = test_app(0);
-        app.handle_input(InputAction::Enter, 0, AudioState::idle());
-        app.handle_input(InputAction::Back, 0, AudioState::idle());
-        assert_eq!(app.nav.current().0, Level::Root);
+        let audio = AudioState::idle();
+        assert_eq!(app.nav.get_items()[0], "Artists");
+        app.handle_input(InputAction::Down, 0, audio);
+        app.handle_input(InputAction::Enter, 0, audio);
+        assert_eq!(app.nav.current().0, Level::AllAlbums);
+        assert_eq!(app.nav.get_items()[0], "Back");
+        app.handle_input(InputAction::Enter, 0, audio);
+        assert_eq!(app.nav.current(), &(Level::Root, 1, 0));
+    }
+
+    #[test]
+    fn selecting_first_song_uses_first_playlist_entry() {
+        let mut app = test_app(0);
+        let audio = AudioState::idle();
+        app.handle_input(InputAction::Down, 0, audio);
+        app.handle_input(InputAction::Down, 0, audio);
+        app.handle_input(InputAction::Enter, 0, audio);
+        assert_eq!(app.nav.get_items()[0], "Back");
+        app.handle_input(InputAction::Down, 0, audio);
+        let intent = app.handle_input(InputAction::Enter, 0, audio);
+        assert!(matches!(intent, Some(PlaybackIntent::Play { path, .. })
+            if path == "Artist/Album/01.mp3"));
+        assert_eq!(app.now_playing.unwrap().queue_index, 0);
     }
 
     #[test]

@@ -16,7 +16,7 @@ pub trait TimeSource {
 }
 
 pub trait InputSource {
-    fn poll(&mut self) -> Option<InputAction>;
+    fn poll(&mut self, now_ms: u64) -> Option<InputAction>;
 }
 
 pub trait AudioOutput {

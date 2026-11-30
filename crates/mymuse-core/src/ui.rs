@@ -415,16 +415,11 @@ pub fn draw_screen<F: Fn(&str, u16) -> f32>(state: &UiFrame, measure: &F) -> Vec
 
         let text_y = y + ITEM_VPAD;
 
-        if state.is_settings {
-            // label-left, `<value>`-right
-            let val = format!(
-                "<{}>",
-                state
-                    .option_values
-                    .and_then(|v| v.get(idx_usize))
-                    .map(|s| s.as_str())
-                    .unwrap_or("")
-            );
+        let setting_value = idx_usize
+            .checked_sub(1)
+            .and_then(|index| state.option_values?.get(index));
+        if let Some(value) = setting_value {
+            let val = format!("<{}>", value);
             let val_w = measure(&val, ITEM_FONT) as i32;
             let val_x = list_x + list_w - LIST_PAD_X - val_w;
             let label_clip_left = list_x + LIST_PAD_X;

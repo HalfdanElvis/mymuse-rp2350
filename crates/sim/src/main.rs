@@ -66,7 +66,7 @@ impl SimInput {
         io::stdout().flush().ok();
         let mut line = String::new();
         if io::stdin().lock().read_line(&mut line).ok()? == 0 {
-            return Some(InputAction::Back); // EOF
+            return None; // EOF
         }
         let action = match line.trim().chars().next()? {
             'd' => InputAction::Down,
@@ -85,7 +85,7 @@ impl SimInput {
 }
 
 impl InputSource for SimInput {
-    fn poll(&mut self) -> Option<InputAction> {
+    fn poll(&mut self, _now_ms: u64) -> Option<InputAction> {
         self.last_action.take()
     }
 }
@@ -698,6 +698,10 @@ fn main() {
         let Some(action) = input.prompt() else { break };
         let now = time.now_ms();
         let mut audio_state = audio.state();
+
+        if let InputAction::SeekEnd(direction) = action {
+            app.handle_input(InputAction::SeekStart(direction), now, audio_state);
+        }
 
         // 1. Handle Input
         if let Some(intent) = app.handle_input(action, now, audio_state) {

@@ -27,12 +27,14 @@ use alloc::vec::Vec;
 // --- Display Imports ---
 use display_interface_spi::SPIInterface;
 use embedded_graphics::{
-    image::{Image, ImageRaw},
-    mono_font::{MonoTextStyle, ascii::FONT_6X10},
+    mono_font::{
+        MonoFont, MonoTextStyle,
+        iso_8859_1::{FONT_5X8, FONT_6X10, FONT_6X12},
+    },
     pixelcolor::{Rgb565, Rgb888},
     prelude::*,
     primitives::{PrimitiveStyle, Rectangle, Triangle},
-    text::Text,
+    text::{Baseline, Text},
 };
 use embedded_hal::spi::MODE_0;
 use embedded_hal_bus::spi::ExclusiveDevice;
@@ -51,7 +53,7 @@ use mymuse_core::system::MockSystemInfo;
 use crate::storage::{DummyTimeSource, SdStorage};
 use embedded_sdmmc::SdCard;
 
-use mymuse_hal::{AudioOutput, Display, InputSource, Storage, TimeSource};
+use mymuse_hal::{AudioOutput, Display, InputSource, Storage};
 
 #[global_allocator]
 static HEAP: Heap = Heap::empty();
@@ -62,6 +64,8 @@ static mut HEAP_MEM: [MaybeUninit<u8>; HEAP_SIZE] = [MaybeUninit::uninit(); HEAP
 // --- Framebuffer in RAM ---
 const WIDTH: usize = 320;
 const HEIGHT: usize = 240;
+const STRIP_HEIGHT: usize = 8;
+const STRIP_COUNT: usize = HEIGHT.div_ceil(STRIP_HEIGHT);
 static mut FRAMEBUF: [Rgb565; WIDTH * HEIGHT] = [Rgb565::BLACK; WIDTH * HEIGHT];
 
 #[unsafe(link_section = ".start_block")]
@@ -155,6 +159,7 @@ impl<'a> OriginDimensions for FrameBuffer<'a> {
 pub struct HardwareDisplay<D> {
     display: D,
     framebuffer: FrameBuffer<'static>,
+    sent_strips: [Option<u64>; STRIP_COUNT],
 }
 
 impl<D> HardwareDisplay<D> {
@@ -162,6 +167,7 @@ impl<D> HardwareDisplay<D> {
         Self {
             display,
             framebuffer,
+            sent_strips: [None; STRIP_COUNT],
         }
     }
 }
@@ -170,8 +176,11 @@ impl<D> Display for HardwareDisplay<D>
 where
     D: DrawTarget<Color = Rgb565>,
 {
-    fn measure_text(&self, text: &str, _size: u16) -> f32 {
-        6.0 * text.chars().count() as f32
+    fn measure_text(&self, text: &str, size: u16) -> f32 {
+        let font = ui_font(size);
+        let count = text.chars().count() as u32;
+        (count * font.character_size.width + count.saturating_sub(1) * font.character_spacing)
+            as f32
     }
 
     fn present(&mut self, cmds: &[DrawCmd], _art: &ArtContext<'_>) {
@@ -197,22 +206,42 @@ where
                     w,
                     h,
                     color_start,
-                    ..
+                    color_end,
                 } => {
-                    let color = rgb_from_u32(*color_start);
-
-                    let _ = Rectangle::new(Point::new(*x, *y), Size::new(*w, *h))
-                        .into_styled(PrimitiveStyle::with_fill(color))
-                        .draw(&mut self.framebuffer);
+                    for row in 0..*h {
+                        let span = h.saturating_sub(1).max(1);
+                        let channel = |shift: u32| {
+                            let start = (*color_start >> shift) & 0xff;
+                            let end = (*color_end >> shift) & 0xff;
+                            ((start * (span - row) + end * row) / span) as u8
+                        };
+                        let color = Rgb565::from(Rgb888::new(channel(16), channel(8), channel(0)));
+                        let area =
+                            Rectangle::new(Point::new(*x, *y + row as i32), Size::new(*w, 1));
+                        let _ = self.framebuffer.fill_solid(&area, color);
+                    }
                 }
 
                 DrawCmd::Text {
-                    x, y, text, color, ..
+                    x,
+                    y,
+                    text,
+                    color,
+                    size,
+                    clip_left,
+                    clip_right,
                 } => {
-                    let color = rgb_from_u32(*color);
-                    let style = MonoTextStyle::new(&FONT_6X10, color);
-
-                    let _ = Text::new(text, Point::new(*x, *y), style).draw(&mut self.framebuffer);
+                    let font = ui_font(*size);
+                    let style = MonoTextStyle::new(font, rgb_from_u32(*color));
+                    let clip = Rectangle::new(
+                        Point::new(*clip_left, 0),
+                        Size::new(
+                            clip_right.saturating_sub(*clip_left).max(0) as u32,
+                            HEIGHT as u32,
+                        ),
+                    );
+                    let _ = Text::with_baseline(text, Point::new(*x, *y), style, Baseline::Top)
+                        .draw(&mut self.framebuffer.clipped(&clip));
                 }
 
                 DrawCmd::Triangle {
@@ -235,19 +264,42 @@ where
             }
         }
 
-        // Send the framebuffer to the display
-        let bytes = unsafe {
-            core::slice::from_raw_parts(
-                self.framebuffer.buffer.as_ptr() as *const u8,
-                self.framebuffer.buffer.len() * 2,
-            )
-        };
+        // Compare horizontal strips so movement in the list or progress bar
+        // does not retransmit the rest of the screen.
+        for (index, pixels) in self
+            .framebuffer
+            .buffer
+            .chunks(WIDTH * STRIP_HEIGHT)
+            .enumerate()
+        {
+            let fingerprint = pixels.iter().fold(5381u64, |hash, pixel| {
+                hash.wrapping_mul(33) ^ u64::from(pixel.into_storage())
+            });
+            if self.sent_strips[index] == Some(fingerprint) {
+                continue;
+            }
+            let area = Rectangle::new(
+                Point::new(0, (index * STRIP_HEIGHT) as i32),
+                Size::new(WIDTH as u32, (pixels.len() / WIDTH) as u32),
+            );
+            if self
+                .display
+                .fill_contiguous(&area, pixels.iter().copied())
+                .is_ok()
+            {
+                self.sent_strips[index] = Some(fingerprint);
+            } else {
+                self.sent_strips[index] = None;
+            }
+        }
+    }
+}
 
-        let raw_image = ImageRaw::<Rgb565>::new(bytes, WIDTH as u32);
-
-        let image = Image::new(&raw_image, Point::zero());
-
-        let _ = image.draw(&mut self.display);
+fn ui_font(size: u16) -> &'static MonoFont<'static> {
+    match size {
+        0..=8 => &FONT_5X8,
+        9..=10 => &FONT_6X10,
+        _ => &FONT_6X12,
     }
 }
 
@@ -366,6 +418,7 @@ fn main() -> ! {
 
     let display = Builder::new(ST7789, di)
         .reset_pin(rst)
+        .display_size(HEIGHT as u16, WIDTH as u16)
         .invert_colors(ColorInversion::Normal)
         .orientation(mipidsi::options::Orientation::new().rotate(mipidsi::options::Rotation::Deg90))
         .init(&mut delay)
@@ -408,9 +461,8 @@ fn main() -> ! {
     // --- 3. App Setup ---
     let mut audio = stubs::StubAudio;
 
-    let mut input = stubs::StubInput::new(pin_up, pin_down, pin_left, pin_right, pin_mid);
+    let mut input = stubs::Dpad::new(pin_up, pin_down, pin_left, pin_right, pin_mid);
 
-    let mut time = stubs::StubTime::new();
     let _decoder = stubs::StubDecoder;
 
     // Scan SD card for audio files
@@ -482,7 +534,8 @@ fn main() -> ! {
 
     let nav = NavState::new(library);
 
-    let mut app = App::new(nav, Box::new(MockSystemInfo::new()), 1.16, 0);
+    let boot_ms = sd_timer.get_counter().ticks() / 1_000;
+    let mut app = App::new(nav, Box::new(MockSystemInfo::new()), 1.16, boot_ms);
 
     info!("entering main loop");
 
@@ -499,14 +552,15 @@ fn main() -> ! {
             }
         });
 
-        let now = time.now_ms();
-        let audio_state = audio.state();
+        let now = sd_timer.get_counter().ticks() / 1_000;
+        let mut audio_state = audio.state();
 
         let mut needs_redraw = false;
 
-        while let Some(action) = input.poll() {
+        while let Some(action) = input.poll(now) {
             if let Some(intent) = app.handle_input(action, now, audio_state) {
                 audio.execute(intent);
+                audio_state = audio.state();
             }
 
             needs_redraw = true;
@@ -514,6 +568,7 @@ fn main() -> ! {
 
         if let Some(intent) = app.tick(now, audio_state) {
             audio.execute(intent);
+            audio_state = audio.state();
             needs_redraw = true;
         }
 

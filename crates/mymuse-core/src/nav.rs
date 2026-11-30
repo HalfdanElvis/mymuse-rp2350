@@ -50,17 +50,18 @@ impl NavState {
 
     pub fn current_album_context(&self) -> Option<(String, String)> {
         let (level, idx, _) = self.current();
+        let content_idx = idx.checked_sub(1);
         match level {
             Level::AlbumsOf(artist) => self
                 .library
                 .get(artist)
-                .and_then(|a| a.keys().nth(*idx))
+                .and_then(|a| a.keys().nth(content_idx?))
                 .map(|album| (artist.clone(), album.clone())),
             Level::TracksOf(artist, album) => Some((artist.clone(), album.clone())),
-            Level::AllAlbums => self.all_albums_list.get(*idx).cloned(),
+            Level::AllAlbums => self.all_albums_list.get(content_idx?).cloned(),
             Level::AllSongs => self
                 .all_songs_cache
-                .get(*idx)
+                .get(content_idx?)
                 .map(|t| (t.artist.clone(), t.album.clone())),
             Level::Root | Level::Artists | Level::Settings => None,
         }
@@ -98,8 +99,8 @@ impl NavState {
     }
 
     fn rebuild_items_cache(&mut self) {
-        let (level, _, _) = self.current();
-        self.items_cache = match level {
+        let level = &self.current().0;
+        let mut items: Vec<String> = match level {
             Level::Root => ["Artists", "Albums", "Songs", "Settings"]
                 .iter()
                 .map(|s| s.to_string())
@@ -128,6 +129,10 @@ impl NavState {
                 .collect(),
             Level::Settings => self.settings.items(),
         };
+        if !matches!(level, Level::Root) {
+            items.insert(0, "Back".into());
+        }
+        self.items_cache = items;
     }
 
     fn rebuild_all_albums_list(&mut self) {
@@ -162,10 +167,14 @@ impl NavState {
     /// cycle.
     pub fn enter(&mut self) -> Option<usize> {
         let (level, selected_idx, _) = self.current().clone();
-        if self.items_cache.is_empty() {
+        if !matches!(level, Level::Root) && selected_idx == 0 {
+            self.back();
             return None;
         }
-        let selected = self.items_cache[selected_idx].clone();
+        let content_idx = selected_idx - usize::from(!matches!(level, Level::Root));
+        let Some(selected) = self.items_cache.get(selected_idx).cloned() else {
+            return None;
+        };
 
         let play = match level {
             Level::Root => {
@@ -183,18 +192,18 @@ impl NavState {
             }
             Level::TracksOf(_, _) => true,
             Level::AllAlbums => {
-                self.enter_all_album(selected_idx);
+                self.enter_all_album(content_idx);
                 false
             }
             Level::AllSongs => true,
             Level::Settings => {
-                self.settings.cycle(selected_idx);
+                self.settings.cycle(content_idx);
                 false
             }
         };
 
         if play {
-            Some(selected_idx)
+            Some(content_idx)
         } else {
             self.rebuild_items_cache();
             None
@@ -236,6 +245,6 @@ impl NavState {
             return None;
         }
         let (_, idx, _) = self.current();
-        self.items_cache.get(*idx).cloned()
+        self.items_cache.get(*idx).filter(|_| *idx > 0).cloned()
     }
 }

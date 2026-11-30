@@ -9,63 +9,37 @@ use mymuse_core::app::{ArtContext, AudioState, InputAction, PlaybackIntent};
 use mymuse_core::draw::DrawCmd;
 use mymuse_core::library::AlbumArt;
 
-use mymuse_hal::{ArtDecoder, AudioOutput, Display, InputSource, Storage, TimeSource};
+use mymuse_hal::{ArtDecoder, AudioOutput, Display, InputSource, Storage};
 
 // ---------------------------------------------------------------------------
-// Time
+// D-pad input
 // ---------------------------------------------------------------------------
 
-pub struct StubTime {
-    now_ms: u64,
-}
+const DEBOUNCE_MS: u64 = 20;
+const SELECT_HOLD_MS: u64 = 500;
 
-impl StubTime {
-    pub fn new() -> Self {
-        Self { now_ms: 0 }
-    }
-}
-
-impl TimeSource for StubTime {
-    fn now_ms(&mut self) -> u64 {
-        self.now_ms = self.now_ms.saturating_add(10);
-        self.now_ms
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Debounced, edge-triggered D-pad input
-// ---------------------------------------------------------------------------
-
-const DEBOUNCE_POLLS: u8 = 3;
-
-/// A button must be observed in the same state for several polls before its
-/// stable state changes. `update` returns true only on a new press edge.
 #[derive(Default)]
 struct ButtonState {
-    stable_pressed: bool,
-    candidate_pressed: bool,
-    candidate_polls: u8,
+    pressed: bool,
+    raw_pressed: bool,
+    changed_ms: u64,
 }
 
 impl ButtonState {
-    fn update(&mut self, pressed: bool) -> bool {
-        if pressed == self.candidate_pressed {
-            self.candidate_polls = self.candidate_polls.saturating_add(1);
-        } else {
-            self.candidate_pressed = pressed;
-            self.candidate_polls = 1;
+    fn update(&mut self, pressed: bool, now_ms: u64) -> Option<bool> {
+        if pressed != self.raw_pressed {
+            self.raw_pressed = pressed;
+            self.changed_ms = now_ms;
         }
-
-        if self.candidate_polls >= DEBOUNCE_POLLS && self.stable_pressed != self.candidate_pressed {
-            self.stable_pressed = self.candidate_pressed;
-            return self.stable_pressed;
+        if pressed != self.pressed && now_ms.saturating_sub(self.changed_ms) >= DEBOUNCE_MS {
+            self.pressed = pressed;
+            return Some(pressed);
         }
-
-        false
+        None
     }
 }
 
-pub struct StubInput<U, D, L, R, M> {
+pub struct Dpad<U, D, L, R, M> {
     up: U,
     down: D,
     left: L,
@@ -77,9 +51,11 @@ pub struct StubInput<U, D, L, R, M> {
     left_state: ButtonState,
     right_state: ButtonState,
     mid_state: ButtonState,
+    mid_started_ms: Option<u64>,
+    pending: [Option<InputAction>; 5],
 }
 
-impl<U, D, L, R, M> StubInput<U, D, L, R, M>
+impl<U, D, L, R, M> Dpad<U, D, L, R, M>
 where
     U: InputPin,
     D: InputPin,
@@ -99,11 +75,13 @@ where
             left_state: ButtonState::default(),
             right_state: ButtonState::default(),
             mid_state: ButtonState::default(),
+            mid_started_ms: None,
+            pending: [None; 5],
         }
     }
 }
 
-impl<U, D, L, R, M> InputSource for StubInput<U, D, L, R, M>
+impl<U, D, L, R, M> InputSource for Dpad<U, D, L, R, M>
 where
     U: InputPin,
     D: InputPin,
@@ -111,36 +89,67 @@ where
     R: InputPin,
     M: InputPin,
 {
-    fn poll(&mut self) -> Option<InputAction> {
+    fn poll(&mut self, now_ms: u64) -> Option<InputAction> {
+        if let Some(action) = self.pending.iter_mut().find_map(Option::take) {
+            return Some(action);
+        }
+
         // Buttons are wired active-low with pull-up inputs.
-        let up_pressed = self.up.is_low().unwrap_or(false);
-        let down_pressed = self.down.is_low().unwrap_or(false);
-        let left_pressed = self.left.is_low().unwrap_or(false);
-        let right_pressed = self.right.is_low().unwrap_or(false);
-        let mid_pressed = self.mid.is_low().unwrap_or(false);
+        let up = self
+            .up_state
+            .update(self.up.is_low().unwrap_or(false), now_ms);
+        let down = self
+            .down_state
+            .update(self.down.is_low().unwrap_or(false), now_ms);
+        let left = self
+            .left_state
+            .update(self.left.is_low().unwrap_or(false), now_ms);
+        let right = self
+            .right_state
+            .update(self.right.is_low().unwrap_or(false), now_ms);
+        let mid = self
+            .mid_state
+            .update(self.mid.is_low().unwrap_or(false), now_ms);
 
-        // Sample every button on every poll so release edges are also seen.
-        let up_edge = self.up_state.update(up_pressed);
-        let down_edge = self.down_state.update(down_pressed);
-        let left_edge = self.left_state.update(left_pressed);
-        let right_edge = self.right_state.update(right_pressed);
-        let mid_edge = self.mid_state.update(mid_pressed);
-
-        // One event per physical press. Holding a button does not repeatedly
-        // move the selection to the beginning or end of the list.
-        if up_edge {
-            Some(InputAction::Up)
-        } else if down_edge {
-            Some(InputAction::Down)
-        } else if left_edge {
-            Some(InputAction::Back)
-        } else if right_edge {
-            Some(InputAction::Enter)
-        } else if mid_edge {
-            Some(InputAction::TogglePause)
+        if mid == Some(true) {
+            self.mid_started_ms = Some(self.mid_state.changed_ms);
+        }
+        let center_action = if let Some(started_ms) = self.mid_started_ms {
+            // Use the candidate release time so debounce does not turn a tap into a hold.
+            let end_ms = if self.mid_state.raw_pressed {
+                now_ms
+            } else {
+                self.mid_state.changed_ms
+            };
+            if end_ms.saturating_sub(started_ms) >= SELECT_HOLD_MS {
+                self.mid_started_ms = None;
+                Some(InputAction::TogglePause)
+            } else if mid == Some(false) {
+                self.mid_started_ms = None;
+                Some(InputAction::Enter)
+            } else {
+                None
+            }
         } else {
             None
-        }
+        };
+
+        let seek = |pressed, direction| {
+            if pressed {
+                InputAction::SeekStart(direction)
+            } else {
+                InputAction::SeekEnd(direction)
+            }
+        };
+
+        self.pending = [
+            (up == Some(true)).then_some(InputAction::Up),
+            (down == Some(true)).then_some(InputAction::Down),
+            left.map(|pressed| seek(pressed, -1)),
+            right.map(|pressed| seek(pressed, 1)),
+            center_action,
+        ];
+        self.pending.iter_mut().find_map(Option::take)
     }
 }
 
