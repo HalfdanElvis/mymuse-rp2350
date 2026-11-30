@@ -34,3 +34,13 @@ target_compile_definitions(mymuse_bluetooth PRIVATE PICO_STACK_SIZE=16384 PICO_C
 pico_enable_stdio_uart(mymuse_bluetooth 0)
 pico_enable_stdio_usb(mymuse_bluetooth 1)
 pico_add_extra_outputs(mymuse_bluetooth)
+
+if(MYMUSE_DR_LIBS_PATH)
+    foreach(header dr_mp3.h dr_flac.h)
+        if(NOT EXISTS "${MYMUSE_DR_LIBS_PATH}/${header}")
+            message(FATAL_ERROR "Missing ${header} in MYMUSE_DR_LIBS_PATH")
+        endif()
+    endforeach()
+    target_sources(mymuse_bluetooth PRIVATE decoder.c)
+    target_include_directories(mymuse_bluetooth PRIVATE "${MYMUSE_DR_LIBS_PATH}")
+endif()

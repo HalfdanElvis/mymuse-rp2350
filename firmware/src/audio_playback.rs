@@ -1,6 +1,10 @@
 use embedded_sdmmc::{BlockDevice, TimeSource};
 use mymuse_core::app::{AudioState, PlaybackIntent};
 
+#[cfg(feature = "compressed-audio")]
+#[path = "decoder.rs"]
+mod decoder;
+
 use super::storage::{PlaybackFile, SdStorage};
 
 unsafe extern "C" {
@@ -92,26 +96,92 @@ impl Wav {
     }
 }
 
+enum Stream<'a, D: BlockDevice, T: TimeSource> {
+    Wav(PlaybackFile<'a, D, T>, Wav),
+    #[cfg(feature = "compressed-audio")]
+    Compressed(decoder::Decoder<'a, D, T>),
+}
+
+impl<D: BlockDevice, T: TimeSource> Stream<'_, D, T> {
+    fn rate(&self) -> u32 {
+        match self {
+            Self::Wav(_, wav) => wav.rate,
+            #[cfg(feature = "compressed-audio")]
+            Self::Compressed(decoder) => decoder.rate,
+        }
+    }
+
+    fn bytes(&self) -> Option<u32> {
+        match self {
+            Self::Wav(_, wav) => Some(wav.bytes),
+            #[cfg(feature = "compressed-audio")]
+            Self::Compressed(decoder) => decoder.frames.map(|frames| frames * 4),
+        }
+    }
+
+    fn seek(&mut self, offset: u32) -> Result<(), &'static str> {
+        match self {
+            Self::Wav(file, wav) => file.seek(wav.start + offset).map_err(|_| "SD seek failed"),
+            #[cfg(feature = "compressed-audio")]
+            Self::Compressed(decoder) => decoder.seek(offset / 4),
+        }
+    }
+
+    fn read(&mut self, samples: &mut [i16]) -> Result<usize, &'static str> {
+        match self {
+            Self::Wav(file, _) => {
+                let bytes = pcm_bytes_mut(samples);
+                if file.read(bytes) != Ok(bytes.len()) {
+                    return Err("SD audio read failed");
+                }
+                Ok(bytes.len())
+            }
+            #[cfg(feature = "compressed-audio")]
+            Self::Compressed(decoder) => Ok(decoder.read_stereo(samples)? * 4),
+        }
+    }
+}
+
+// RP2350 is little-endian, matching the WAV and Bluetooth PCM byte order.
+fn pcm_bytes_mut(samples: &mut [i16]) -> &mut [u8] {
+    unsafe {
+        core::slice::from_raw_parts_mut(
+            samples.as_mut_ptr().cast(),
+            core::mem::size_of_val(samples),
+        )
+    }
+}
+
 struct Track<'a, D: BlockDevice, T: TimeSource> {
-    file: PlaybackFile<'a, D, T>,
-    wav: Wav,
+    stream: Stream<'a, D, T>,
+    eof: bool,
     start_offset: u32,
     queued: u32,
     paused: bool,
     ended: bool,
 }
 
-pub struct WavPlayback<'a, D: BlockDevice, T: TimeSource> {
+pub struct AudioPlayback<'a, D: BlockDevice, T: TimeSource> {
     storage: &'a SdStorage<D, T>,
     track: Option<Track<'a, D, T>>,
 }
 
-impl<'a, D: BlockDevice, T: TimeSource> WavPlayback<'a, D, T> {
+impl<'a, D: BlockDevice, T: TimeSource> AudioPlayback<'a, D, T> {
     pub fn new(storage: &'a SdStorage<D, T>) -> Self {
         Self {
             storage,
             track: None,
         }
+    }
+
+    pub fn seek_on_release(&self) -> bool {
+        #[cfg(feature = "compressed-audio")]
+        return self
+            .track
+            .as_ref()
+            .is_some_and(|track| matches!(track.stream, Stream::Compressed(_)));
+        #[cfg(not(feature = "compressed-audio"))]
+        false
     }
 
     pub fn state(&self) -> AudioState {
@@ -120,19 +190,23 @@ impl<'a, D: BlockDevice, T: TimeSource> WavPlayback<'a, D, T> {
         };
         let consumed = unsafe { mymuse_pcm_position() };
         let position = if track.ended {
-            track.wav.bytes
+            track.queued
         } else {
             track
                 .start_offset
                 .saturating_add(consumed)
-                .min(track.wav.bytes)
+                .min(track.queued)
         };
-        let bytes_per_second = (track.wav.rate * 4) as f32;
+        let bytes_per_second = (track.stream.rate() * 4) as f32;
         AudioState {
             position_secs: position as f32 / bytes_per_second,
             is_paused: track.paused,
-            is_empty: position == track.wav.bytes,
-            duration_secs: Some(track.wav.bytes as f32 / bytes_per_second),
+            is_empty: track.ended || (track.eof && position == track.queued),
+            duration_secs: track
+                .stream
+                .bytes()
+                .or(track.eof.then_some(track.queued))
+                .map(|bytes| bytes as f32 / bytes_per_second),
         }
     }
 
@@ -148,26 +222,40 @@ impl<'a, D: BlockDevice, T: TimeSource> WavPlayback<'a, D, T> {
                     .storage
                     .open_playback(&path)
                     .map_err(|_| "Could not open SD track")?;
-                let wav = Wav::parse(&file)?;
-                if wav.rate != rate {
-                    return Err(if rate == 48_000 {
-                        "Headphones negotiated 48 kHz. Use a 48 kHz WAV."
-                    } else {
-                        "Headphones negotiated 44.1 kHz. Use a 44.1 kHz WAV."
+                let stream = match path.rsplit_once('.').map(|(_, ext)| ext) {
+                    #[cfg(feature = "compressed-audio")]
+                    Some(ext)
+                        if ext.eq_ignore_ascii_case("mp3") || ext.eq_ignore_ascii_case("flac") =>
+                    {
+                        Stream::Compressed(decoder::Decoder::open(
+                            file,
+                            ext.eq_ignore_ascii_case("flac"),
+                        )?)
+                    }
+                    _ => {
+                        let wav = Wav::parse(&file)?;
+                        Stream::Wav(file, wav)
+                    }
+                };
+                if stream.rate() != rate {
+                    return Err(match stream.rate() {
+                        48_000 => "48 kHz file. Bluetooth needs 44.1 kHz.",
+                        96_000 => "96 kHz file. Bluetooth needs 44.1 kHz.",
+                        _ => "Bluetooth playback requires 44.1 kHz audio",
                     });
                 }
                 if !unsafe { mymuse_pcm_prepare() } {
                     return Err("Bluetooth disconnected");
                 }
                 self.track = Some(Track {
-                    file,
-                    wav,
+                    stream,
+                    eof: false,
                     start_offset: 0,
                     queued: 0,
                     paused: false,
                     ended: false,
                 });
-                self.seek(from_secs)?;
+                self.seek(from_secs, false)?;
                 if !unsafe { mymuse_pcm_start() } {
                     return Err("Could not start Bluetooth stream");
                 }
@@ -187,7 +275,7 @@ impl<'a, D: BlockDevice, T: TimeSource> WavPlayback<'a, D, T> {
                     }
                 }
             }
-            PlaybackIntent::SeekTo(seconds) => self.seek(seconds)?,
+            PlaybackIntent::SeekTo(seconds) => self.seek(seconds, true)?,
         }
         Ok(())
     }
@@ -198,7 +286,7 @@ impl<'a, D: BlockDevice, T: TimeSource> WavPlayback<'a, D, T> {
         }
     }
 
-    fn seek(&mut self, seconds: f32) -> Result<(), &'static str> {
+    fn seek(&mut self, seconds: f32, restart: bool) -> Result<(), &'static str> {
         let Some(track) = &mut self.track else {
             return Ok(());
         };
@@ -207,14 +295,32 @@ impl<'a, D: BlockDevice, T: TimeSource> WavPlayback<'a, D, T> {
         }
         track.ended = false;
         unsafe { mymuse_pcm_flush() };
-        let frames = ((seconds * track.wav.rate as f32) as u32).min(track.wav.bytes / 4);
-        track.start_offset = frames * 4;
+        let frames = (seconds * track.stream.rate() as f32) as u32;
+        let limit = track.stream.bytes().unwrap_or(u32::MAX) / 4;
+        track.start_offset = frames.min(limit) * 4;
         track.queued = track.start_offset;
-        track
-            .file
-            .seek(track.wav.start + track.queued)
-            .map_err(|_| "SD seek failed")?;
-        self.refill()?;
+        track.eof = false;
+        if track.start_offset != 0 || seconds != 0.0 || restart {
+            let started = super::now_ms(&super::SdkDelay);
+            track.stream.seek(track.start_offset)?;
+            if restart {
+                use core::fmt::Write;
+                let elapsed = super::now_ms(&super::SdkDelay).saturating_sub(started);
+                let _ = writeln!(
+                    super::SdkSerial,
+                    "Decoder seek to {:.1}s took {} ms",
+                    seconds,
+                    elapsed
+                );
+            }
+        }
+        // Restart with about 46 ms of PCM on a compressed seek. Fill the
+        // rest of the ring during normal playback instead of delaying resume.
+        if restart && self.seek_on_release() {
+            self.refill_up_to(8 * 1024)?;
+        } else {
+            self.refill()?;
+        }
         let paused = self.track.as_ref().unwrap().paused;
         unsafe { mymuse_pcm_pause(paused) };
         Ok(())
@@ -225,6 +331,10 @@ impl<'a, D: BlockDevice, T: TimeSource> WavPlayback<'a, D, T> {
     }
 
     pub fn refill(&mut self) -> Result<(), &'static str> {
+        self.refill_up_to(usize::MAX)
+    }
+
+    fn refill_up_to(&mut self, budget: usize) -> Result<(), &'static str> {
         let Some(track) = &mut self.track else {
             return Ok(());
         };
@@ -238,32 +348,42 @@ impl<'a, D: BlockDevice, T: TimeSource> WavPlayback<'a, D, T> {
             return Err("Bluetooth disconnected");
         }
 
-        if track
-            .start_offset
-            .saturating_add(unsafe { mymuse_pcm_position() })
-            >= track.wav.bytes
+        if track.eof
+            && track
+                .start_offset
+                .saturating_add(unsafe { mymuse_pcm_position() })
+                >= track.queued
         {
             track.ended = true;
             unsafe { mymuse_pcm_finish() };
             return Ok(());
         }
 
-        let mut bytes = [0u8; 1024];
-        // Use a bounded snapshot of free space so refilling cannot starve the UI.
-        let mut space = unsafe { mymuse_pcm_space() };
-        while space >= 4 && track.queued < track.wav.bytes {
-            let count = bytes
-                .len()
-                .min(space)
-                .min((track.wav.bytes - track.queued) as usize);
-            if track.file.read(&mut bytes[..count]) != Ok(count) {
-                return Err("SD audio read failed");
-            }
-            let last = track.queued + count as u32 == track.wav.bytes;
-            if !unsafe { mymuse_pcm_write(bytes.as_ptr(), count, last) } {
+        let mut samples = [0i16; 512];
+        let mut space = unsafe { mymuse_pcm_space() }.min(budget);
+        while space >= 4 && !track.eof {
+            // WAV reads exactly the data chunk. Compressed decoders report EOF
+            // with a short read and may not advertise a duration up front.
+            let available = match &track.stream {
+                Stream::Wav(_, wav) => (wav.bytes - track.queued) as usize,
+                #[cfg(feature = "compressed-audio")]
+                Stream::Compressed(_) => usize::MAX,
+            };
+            let requested = 1024.min(space).min(available) / 4 * 4;
+            let count = if requested == 0 {
+                0
+            } else {
+                track.stream.read(&mut samples[..requested / 2])?
+            };
+            track.eof = count < requested || count == available;
+            let bytes = pcm_bytes_mut(&mut samples)[..count].as_ptr();
+            if !unsafe { mymuse_pcm_write(bytes, count, track.eof) } {
                 return Err("Bluetooth audio buffer unavailable");
             }
-            track.queued += count as u32;
+            track.queued = track
+                .queued
+                .checked_add(count as u32)
+                .ok_or("Track is too long")?;
             space -= count;
         }
         Ok(())

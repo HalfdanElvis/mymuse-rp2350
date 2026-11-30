@@ -16,7 +16,9 @@ const MAX_OPEN_FILES: usize = 4;
 const MAX_OPEN_VOLUMES: usize = 1;
 
 // Large enough for typical FAT long filenames.
-const LFN_BUFFER_SIZE: usize = 256;
+// FAT long names can contain up to 255 UTF-16 units. The iterator
+// converts them to UTF-8, which can take up to three bytes per unit.
+const LFN_BUFFER_SIZE: usize = 768;
 
 pub struct SdStorage<D, T>
 where
@@ -385,7 +387,10 @@ where
 {
     match dir.open_long_name_file_in_dir(filename, Mode::ReadOnly) {
         Ok(file) => Ok(file),
-        Err(_) => dir.open_file_in_dir(filename, Mode::ReadOnly),
+        Err(_) => {
+            let short_name = find_short_name(dir, filename)?;
+            dir.open_file_in_dir(short_name, Mode::ReadOnly)
+        }
     }
 }
 

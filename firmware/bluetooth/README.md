@@ -31,3 +31,18 @@ Reboot with the card inserted, connect the headphones in Settings, and select
 the track under Songs. Hold the center button to pause or resume. Tap left or
 right to restart or switch tracks, or hold either direction to seek. USB serial
 reports connection, file format, and read errors.
+
+
+## Enable MP3 and FLAC
+
+Clone [dr_libs](https://github.com/mackron/dr_libs) alongside the SDK. Use a
+revision whose MP3 and FLAC callback APIs include the tell callback.
+
+```bash
+./firmware/bluetooth/build.sh ../pico-sdk ../pico-examples /tmp/mymuse-codecs-build ../dr_libs
+```
+
+The compressed-audio build adds 44.1 kHz mono and stereo MP3 and FLAC files
+to the library. Mono is duplicated into both Bluetooth channels. The backend
+decodes to 16-bit PCM in bounded chunks and reads the source from SD.
+The three-argument build continues to support WAV playback.

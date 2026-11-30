@@ -42,6 +42,7 @@ critical-section = "1.2"
 
 [features]
 bluetooth = []
+compressed-audio = ["bluetooth"]
 
 [lib]
 path = "src/sdk_lib.rs"

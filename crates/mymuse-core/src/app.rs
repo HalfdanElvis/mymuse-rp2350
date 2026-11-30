@@ -143,6 +143,7 @@ impl PaneArtState {
 struct SeekHold {
     direction: i8,
     started_ms: u64,
+    start_position_secs: f32,
     last_action_ms: Option<u64>,
     hold_triggered: bool,
 }
@@ -166,6 +167,7 @@ pub struct App {
     last_header_title: Option<String>,
 
     seek_hold: Option<SeekHold>,
+    pub seek_on_release: bool,
 }
 
 impl App {
@@ -187,6 +189,7 @@ impl App {
             header_scroll_start_ms: now_ms,
             last_header_title: None,
             seek_hold: None,
+            seek_on_release: false,
         }
     }
 
@@ -203,7 +206,9 @@ impl App {
         }
 
         // Hold-to-seek repeat fires here.
-        if let Some(intent) = self.process_seek_hold(now_ms, &audio) {
+        if !self.seek_on_release
+            && let Some(intent) = self.process_seek_hold(now_ms, &audio)
+        {
             return Some(intent);
         }
 
@@ -257,7 +262,7 @@ impl App {
                 }
             }
             InputAction::SeekStart(dir) => {
-                self.start_seek_hold(dir, now_ms);
+                self.start_seek_hold(dir, now_ms, audio.position_secs);
                 None
             }
             InputAction::SeekEnd(dir) => self.handle_seek_release(dir, now_ms, &audio),
@@ -291,10 +296,16 @@ impl App {
             None
         };
 
+        let seek_preview = self
+            .seek_hold
+            .as_ref()
+            .filter(|_| self.seek_on_release)
+            .and_then(|hold| self.deferred_seek_target(hold, now_ms, audio));
         let now_view = self.now_playing.as_ref().map(|np| NowPlayingView {
             title: &np.track.title,
             artist: &np.track.artist,
-            elapsed: audio.position_secs,
+            elapsed: seek_preview.unwrap_or(audio.position_secs),
+            seeking: seek_preview.is_some(),
             duration: if np.duration > 0.0 {
                 np.duration
             } else {
@@ -505,22 +516,48 @@ impl App {
     fn seek_relative(&self, delta: f32, audio: &AudioState) -> Option<PlaybackIntent> {
         let np = self.now_playing.as_ref()?;
         let duration = audio.duration_secs.unwrap_or(np.duration);
-        if duration <= 0.0 {
+        if duration <= 0.0 && !self.seek_on_release {
             return None;
         }
-        let target = (audio.position_secs + delta).clamp(0.0, duration);
+        let target = (audio.position_secs + delta).max(0.0);
+        let target = if duration > 0.0 {
+            target.min(duration)
+        } else {
+            target
+        };
         Some(PlaybackIntent::SeekTo(target))
     }
 
     // --- Seek hold -------------------------------------------------------
 
-    fn start_seek_hold(&mut self, direction: i8, now_ms: u64) {
+    fn start_seek_hold(&mut self, direction: i8, now_ms: u64, position_secs: f32) {
         self.seek_hold = Some(SeekHold {
             direction,
             started_ms: now_ms,
+            start_position_secs: position_secs,
             last_action_ms: None,
             hold_triggered: false,
         });
+    }
+
+    fn deferred_seek_target(
+        &self,
+        hold: &SeekHold,
+        now_ms: u64,
+        audio: &AudioState,
+    ) -> Option<f32> {
+        let track = self.now_playing.as_ref()?;
+        let held_for = now_ms.saturating_sub(hold.started_ms);
+        let elapsed = held_for.checked_sub(SEEK_HOLD_THRESHOLD_MS)?;
+        let steps = 1 + elapsed / SEEK_HOLD_REPEAT_MS;
+        let delta = hold.direction as f32 * SEEK_STEP_SECS * steps as f32;
+        let target = (hold.start_position_secs + delta).max(0.0);
+        let duration = audio.duration_secs.unwrap_or(track.duration);
+        Some(if duration > 0.0 {
+            target.min(duration)
+        } else {
+            target
+        })
     }
 
     fn process_seek_hold(&mut self, now_ms: u64, audio: &AudioState) -> Option<PlaybackIntent> {
@@ -560,6 +597,9 @@ impl App {
             } else {
                 self.tap_left(audio, now_ms)
             }
+        } else if self.seek_on_release {
+            self.deferred_seek_target(&hold, now_ms, audio)
+                .map(PlaybackIntent::SeekTo)
         } else if !hold.hold_triggered {
             self.seek_relative(direction as f32 * SEEK_STEP_SECS, audio)
         } else {
@@ -706,6 +746,42 @@ mod tests {
         assert_eq!(app.nav.get_items()[0], "Back");
         app.handle_input(InputAction::Enter, 0, audio);
         assert_eq!(app.nav.current(), &(Level::Root, 1, 0));
+    }
+
+    #[test]
+    fn deferred_seek_emits_one_intent_after_release() {
+        let mut app = test_app(0);
+        let audio = AudioState {
+            position_secs: 10.0,
+            duration_secs: Some(60.0),
+            is_empty: false,
+            is_paused: false,
+        };
+        app.handle_input(InputAction::Down, 0, audio);
+        app.handle_input(InputAction::Down, 0, audio);
+        app.handle_input(InputAction::Enter, 0, audio);
+        app.handle_input(InputAction::Down, 0, audio);
+        app.handle_input(InputAction::Enter, 0, audio);
+        app.seek_on_release = true;
+        app.handle_input(InputAction::SeekStart(1), 0, audio);
+        assert_eq!(
+            app.deferred_seek_target(app.seek_hold.as_ref().unwrap(), 500, &audio),
+            Some(15.0)
+        );
+        let moved_audio = AudioState {
+            position_secs: 11.1,
+            ..audio
+        };
+        assert_eq!(
+            app.deferred_seek_target(app.seek_hold.as_ref().unwrap(), 1100, &moved_audio),
+            Some(20.0)
+        );
+        assert!(app.tick(500, audio).is_none());
+        assert!(app.tick(1000, audio).is_none());
+        assert!(matches!(
+            app.handle_input(InputAction::SeekEnd(1), 1100, moved_audio),
+            Some(PlaybackIntent::SeekTo(20.0))
+        ));
     }
 
     #[test]

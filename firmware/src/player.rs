@@ -621,7 +621,7 @@ fn main() -> ! {
 
     let boot_ms = now_ms(&sd_timer);
     #[cfg(feature = "bluetooth")]
-    let mut audio = wav_playback::WavPlayback::new(&storage);
+    let mut audio = audio_playback::AudioPlayback::new(&storage);
     let mut app = App::new(nav, Box::new(MockSystemInfo::new()), 1.16, boot_ms);
 
     info!("entering main loop");
@@ -672,12 +672,17 @@ fn main() -> ! {
         let next_input = buffered_dpad::pop;
 
         while let Some((action, sampled_ms)) = next_input() {
+            #[cfg(feature = "bluetooth")]
+            {
+                app.seek_on_release = audio.seek_on_release();
+            }
             if let Some(intent) = app.handle_input(action, sampled_ms, audio_state) {
                 #[cfg(not(feature = "bluetooth"))]
                 audio.execute(intent);
                 #[cfg(feature = "bluetooth")]
                 {
-                    if matches!(intent, mymuse_core::app::PlaybackIntent::Play { .. }) {
+                    if let mymuse_core::app::PlaybackIntent::Play { ref path, .. } = intent {
+                        info!("Opening track: {}", path);
                         playback_error = None;
                     }
                     if playback_error.is_none() {
@@ -708,11 +713,18 @@ fn main() -> ! {
             needs_redraw |= bluetooth.service(&mut app.nav, allow_startup_reconnect);
         }
 
+        #[cfg(feature = "bluetooth")]
+        {
+            app.seek_on_release = audio.seek_on_release();
+        }
         if let Some(intent) = app.tick(now, audio_state) {
             #[cfg(not(feature = "bluetooth"))]
             audio.execute(intent);
             #[cfg(feature = "bluetooth")]
             {
+                if let mymuse_core::app::PlaybackIntent::Play { ref path, .. } = intent {
+                    info!("Opening track: {}", path);
+                }
                 if let Err(error) = audio.execute(intent) {
                     audio.stop();
                     playback_error = Some((error, stopped_audio(audio_state)));
@@ -820,7 +832,11 @@ extern "C" fn mymuse_main() -> ! {
 }
 
 fn playback_extensions() -> &'static [&'static str] {
-    #[cfg(feature = "bluetooth")]
+    #[cfg(feature = "compressed-audio")]
+    {
+        &["wav", "mp3", "flac"]
+    }
+    #[cfg(all(feature = "bluetooth", not(feature = "compressed-audio")))]
     {
         &["wav"]
     }
@@ -831,8 +847,8 @@ fn playback_extensions() -> &'static [&'static str] {
 }
 
 #[cfg(feature = "bluetooth")]
-#[path = "wav_playback.rs"]
-mod wav_playback;
+#[path = "audio_playback.rs"]
+mod audio_playback;
 
 #[cfg(feature = "bluetooth")]
 #[path = "buffered_dpad.rs"]

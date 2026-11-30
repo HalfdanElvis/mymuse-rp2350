@@ -67,6 +67,7 @@ pub struct NowPlayingView<'a> {
     pub title: &'a str,
     pub artist: &'a str,
     pub elapsed: f32,
+    pub seeking: bool,
     pub duration: f32,
 }
 
@@ -620,7 +621,11 @@ pub fn draw_screen<F: Fn(&str, u16) -> f32>(state: &UiFrame, measure: &F) -> Vec
         }
 
         // Time display (right-aligned)
-        let time_str = format!("{} / {}", fmt_time(now.elapsed), fmt_time(now.duration));
+        let time_str = if now.seeking {
+            format!("Seek {}", fmt_time(now.elapsed))
+        } else {
+            format!("{} / {}", fmt_time(now.elapsed), fmt_time(now.duration))
+        };
         let time_w = measure(&time_str, NOWPLAY_ARTIST_FONT) as i32;
         let timer_x = SCREEN_W - NOWPLAY_PAD - time_w;
         let icon_right = timer_x + time_w;
@@ -766,6 +771,7 @@ mod tests {
             artist: "Artist",
             elapsed: 30.0,
             duration: 100.0,
+            seeking: false,
         });
         frame.has_now_art = false;
         let cmds = draw_screen(&frame, &mock_measure);
