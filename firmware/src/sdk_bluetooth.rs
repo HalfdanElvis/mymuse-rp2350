@@ -104,7 +104,7 @@ impl Bluetooth {
         }
     }
 
-    pub fn service(&mut self, nav: &mut NavState) -> bool {
+    pub fn service(&mut self, nav: &mut NavState, allow_startup_reconnect: bool) -> bool {
         let mut changed = false;
         let mut event = Event {
             kind: 0,
@@ -150,7 +150,8 @@ impl Bluetooth {
             self.startup_devices = Vec::new().into_iter();
         }
         let command = manual_command.or_else(|| {
-            if self.startup_connecting || !unsafe { mymuse_bt_ready() } {
+            if !allow_startup_reconnect || self.startup_connecting || !unsafe { mymuse_bt_ready() }
+            {
                 return None;
             }
             let address = self.startup_devices.next()?;

@@ -80,7 +80,9 @@ const WIDTH: usize = 320;
 const HEIGHT: usize = 240;
 const STRIP_HEIGHT: usize = 8;
 const STRIP_COUNT: usize = HEIGHT.div_ceil(STRIP_HEIGHT);
-const STRIPS_PER_PASS: usize = 3;
+const STRIPS_PER_PASS: usize = 2;
+// Refresh unchanged rows gradually because the panel can't report bad pixels.
+const PANEL_REFRESH_INTERVAL_MS: u64 = 100;
 static mut PANEL_PIXELS: [u8; 2 * WIDTH * STRIP_HEIGHT] = [0; 2 * WIDTH * STRIP_HEIGHT];
 static mut FRAMEBUF: [Rgb565; WIDTH * HEIGHT] = [Rgb565::BLACK; WIDTH * HEIGHT];
 
@@ -628,6 +630,12 @@ fn main() -> ! {
     #[cfg(feature = "bluetooth")]
     let mut tick = 0u32;
     let mut last_render_ms = 0;
+    let mut needs_redraw = true;
+    let mut first_frame_complete = false;
+    let mut refresh_strip = 0;
+    let mut refresh_due = boot_ms + PANEL_REFRESH_INTERVAL_MS;
+    #[cfg(feature = "bluetooth")]
+    let mut startup_reconnect_after = None;
     #[cfg(feature = "bluetooth")]
     let mut playback_error: Option<(&'static str, mymuse_core::app::AudioState)> = None;
     #[cfg(feature = "bluetooth")]
@@ -647,7 +655,6 @@ fn main() -> ! {
 
         let now = now_ms(&sd_timer);
         let mut audio_state = audio.state();
-        let mut needs_redraw = false;
         #[cfg(feature = "bluetooth")]
         {
             if let Err(error) = audio.refill() {
@@ -696,7 +703,9 @@ fn main() -> ! {
 
         #[cfg(feature = "bluetooth")]
         if let Some(bluetooth) = &mut bluetooth {
-            needs_redraw |= bluetooth.service(&mut app.nav);
+            let allow_startup_reconnect =
+                startup_reconnect_after.is_some_and(|deadline| now >= deadline);
+            needs_redraw |= bluetooth.service(&mut app.nav, allow_startup_reconnect);
         }
 
         if let Some(intent) = app.tick(now, audio_state) {
@@ -718,12 +727,22 @@ fn main() -> ! {
             needs_redraw = true;
         }
 
+        if first_frame_complete && display.next_strip == STRIP_COUNT && now >= refresh_due {
+            display.sent_strips[refresh_strip] = None;
+            refresh_strip = (refresh_strip + 1) % STRIP_COUNT;
+            refresh_due = now + PANEL_REFRESH_INTERVAL_MS;
+            needs_redraw = true;
+        }
+
         // Throttled rendering at ~20 FPS
         if display.next_strip == STRIP_COUNT && now.saturating_sub(last_render_ms) >= 50 {
             needs_redraw = true;
         }
 
-        if needs_redraw {
+        // Finish the current LCD frame before reusing the framebuffer. Keep
+        // handling input and coalesce its redraws into the next frame.
+        if needs_redraw && display.next_strip == STRIP_COUNT {
+            needs_redraw = false;
             #[allow(unused_mut)]
             let mut frame = {
                 let measure = |text: &str, size: u16| display.measure_text(text, size);
@@ -772,6 +791,13 @@ fn main() -> ! {
         }
 
         let display_pending = display.flush(STRIPS_PER_PASS);
+        if !display_pending && !first_frame_complete {
+            first_frame_complete = true;
+            #[cfg(feature = "bluetooth")]
+            {
+                startup_reconnect_after = Some(now_ms(&sd_timer) + 400);
+            }
+        }
         delay.delay_ms(if display_pending { 1 } else { 5 });
     }
 }
