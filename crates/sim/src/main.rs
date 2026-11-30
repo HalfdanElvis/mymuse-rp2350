@@ -722,7 +722,7 @@ fn main() {
                     ));
                     BluetoothEvent::ScanComplete
                 }
-                BluetoothCommand::Connect(_) => BluetoothEvent::Connected,
+                BluetoothCommand::Connect(address) => BluetoothEvent::Connected(address),
                 BluetoothCommand::SetTone(enabled) => BluetoothEvent::ToneChanged(enabled),
                 BluetoothCommand::Disconnect => BluetoothEvent::Disconnected,
             };

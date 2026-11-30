@@ -329,7 +329,11 @@ impl App {
             title: &title,
             clock: clock_str,
             battery: self.system_info.battery(),
-            bluetooth: self.system_info.bluetooth(),
+            bluetooth: self
+                .nav
+                .bluetooth
+                .as_ref()
+                .map_or_else(|| self.system_info.bluetooth(), |menu| menu.is_connected()),
             headphones: self.system_info.headphones(),
             now: now_view,
             has_now_art: now_art_present,

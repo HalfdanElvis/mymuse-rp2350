@@ -3,7 +3,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec; // for the vec![] macro
 
-use crate::bluetooth::{BluetoothCommand, BluetoothEvent, BluetoothMenu};
+use crate::bluetooth::{Address, BluetoothCommand, BluetoothEvent, BluetoothMenu};
 use crate::library::{Library, Track};
 use crate::settings::Settings;
 
@@ -214,8 +214,8 @@ impl NavState {
             }
             Level::AllSongs => true,
             Level::Bluetooth => {
-                self.pending_bluetooth = self.bluetooth.as_mut()?.select(content_idx);
-                if self.pending_bluetooth.is_some() {
+                if let Some(command) = self.bluetooth.as_mut()?.select(content_idx) {
+                    self.pending_bluetooth = Some(command);
                     self.level_stack.last_mut().unwrap().1 = 0;
                     self.level_stack.last_mut().unwrap().2 = 0;
                 }
@@ -278,10 +278,20 @@ impl NavState {
         self.pending_bluetooth.take()
     }
 
+    pub fn connect_saved_bluetooth(&mut self, address: Address) -> Option<BluetoothCommand> {
+        let command = self.bluetooth.as_mut()?.connect_saved(address)?;
+        self.refresh_bluetooth_menu();
+        Some(command)
+    }
+
     pub fn update_bluetooth(&mut self, event: BluetoothEvent) {
         if let Some(menu) = &mut self.bluetooth {
             menu.update(event);
         }
+        self.refresh_bluetooth_menu();
+    }
+
+    fn refresh_bluetooth_menu(&mut self) {
         if matches!(self.current().0, Level::Bluetooth) {
             self.rebuild_items_cache();
             let last_item = self.items_cache.len().saturating_sub(1);

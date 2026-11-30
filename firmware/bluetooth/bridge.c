@@ -6,6 +6,7 @@
 #include "hardware/clocks.h"
 #include "btstack_config.h"
 #include "btstack.h"
+#include "btstack_tlv.h"
 
 #undef HAVE_BTSTACK_STDIN
 #undef ENABLE_MODPLAYER
@@ -31,6 +32,15 @@ static void push_event(menu_event event) {
 
 static void queue_event(uint8_t kind, uint8_t code) {
     push_event((menu_event){.kind = kind, .code = code});
+}
+
+static uint8_t connected_address[6];
+
+static void queue_connected(const uint8_t *address) {
+    menu_event event = {.kind = 3};
+    memcpy(event.address, address, sizeof(event.address));
+    memcpy(connected_address, event.address, sizeof(connected_address));
+    push_event(event);
 }
 
 static void queue_device(const uint8_t *packet) {
@@ -114,16 +124,34 @@ bool mymuse_bt_init(void) {
     return bluetooth_initialized;
 }
 
+bool mymuse_bt_ready(void) {
+    cyw43_arch_lwip_begin();
+    bool ready = radio_ready;
+    cyw43_arch_lwip_end();
+    return ready;
+}
+
 uint8_t mymuse_bt_command(uint8_t kind, const uint8_t *address) {
     uint8_t status = ERROR_CODE_COMMAND_DISALLOWED;
     cyw43_arch_lwip_begin();
     if (radio_ready) {
         switch (kind) {
         case 1:
+            if (inquiry_running) {
+                status = ERROR_CODE_SUCCESS;
+                break;
+            }
             status = gap_inquiry_start(6);
             inquiry_running = status == ERROR_CODE_SUCCESS;
             break;
         case 2:
+            if (inquiry_running) break;
+            if (media_tracker.stream_opened &&
+                memcmp(connected_address, address, sizeof(connected_address)) == 0) {
+                queue_connected(connected_address);
+                status = ERROR_CODE_SUCCESS;
+                break;
+            }
             memcpy(device_addr, address, sizeof(device_addr));
             status = a2dp_source_establish_stream(device_addr, &media_tracker.a2dp_cid);
             break;
@@ -273,4 +301,27 @@ static bool sample_dpad(struct repeating_timer *timer) {
 bool mymuse_dpad_start(void) {
     static struct repeating_timer timer;
     return add_repeating_timer_ms(-2, sample_dpad, NULL, &timer);
+}
+
+// MyMuse's list uses one app-specific TLV alongside BTstack's pairing keys.
+#define MYMUSE_SAVED_DEVICES_TAG UINT32_C(0x4D4D4254)
+
+int32_t mymuse_bt_read_saved(uint8_t *data, size_t capacity) {
+    const btstack_tlv_t *tlv;
+    void *context;
+    cyw43_arch_lwip_begin();
+    btstack_tlv_get_instance(&tlv, &context);
+    int32_t size = tlv ? tlv->get_tag(context, MYMUSE_SAVED_DEVICES_TAG, data, capacity) : -1;
+    cyw43_arch_lwip_end();
+    return size;
+}
+
+int32_t mymuse_bt_write_saved(const uint8_t *data, size_t size) {
+    const btstack_tlv_t *tlv;
+    void *context;
+    cyw43_arch_lwip_begin();
+    btstack_tlv_get_instance(&tlv, &context);
+    int32_t result = tlv ? tlv->store_tag(context, MYMUSE_SAVED_DEVICES_TAG, data, size) : -1;
+    cyw43_arch_lwip_end();
+    return result;
 }

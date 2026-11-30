@@ -32,7 +32,8 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 // --- Display Imports ---
-use display_interface_spi::SPIInterface;
+#[path = "panel_spi.rs"]
+mod panel_spi;
 use embedded_graphics::{
     mono_font::{
         MonoFont, MonoTextStyle,
@@ -47,6 +48,7 @@ use embedded_hal::spi::MODE_0;
 use embedded_hal_bus::spi::ExclusiveDevice;
 use fugit::RateExtU32;
 use mipidsi::{Builder, models::ST7789, options::ColorInversion};
+use panel_spi::PanelSpi;
 use rp235x_hal::gpio::FunctionSpi;
 use rp235x_hal::spi::Spi;
 
@@ -78,6 +80,8 @@ const WIDTH: usize = 320;
 const HEIGHT: usize = 240;
 const STRIP_HEIGHT: usize = 8;
 const STRIP_COUNT: usize = HEIGHT.div_ceil(STRIP_HEIGHT);
+const STRIPS_PER_PASS: usize = 3;
+static mut PANEL_PIXELS: [u8; 2 * WIDTH * STRIP_HEIGHT] = [0; 2 * WIDTH * STRIP_HEIGHT];
 static mut FRAMEBUF: [Rgb565; WIDTH * HEIGHT] = [Rgb565::BLACK; WIDTH * HEIGHT];
 
 #[cfg(not(feature = "bluetooth"))]
@@ -176,6 +180,8 @@ pub struct HardwareDisplay<D> {
     display: D,
     framebuffer: FrameBuffer<'static>,
     sent_strips: [Option<u64>; STRIP_COUNT],
+    staged_strips: [u64; STRIP_COUNT],
+    next_strip: usize,
 }
 
 impl<D> HardwareDisplay<D> {
@@ -184,6 +190,8 @@ impl<D> HardwareDisplay<D> {
             display,
             framebuffer,
             sent_strips: [None; STRIP_COUNT],
+            staged_strips: [0; STRIP_COUNT],
+            next_strip: STRIP_COUNT,
         }
     }
 }
@@ -200,6 +208,13 @@ where
     }
 
     fn present(&mut self, cmds: &[DrawCmd], _art: &ArtContext<'_>) {
+        self.stage(cmds);
+        self.flush(STRIP_COUNT);
+    }
+}
+
+impl<D: DrawTarget<Color = Rgb565>> HardwareDisplay<D> {
+    fn stage(&mut self, cmds: &[DrawCmd]) {
         // Clear the RAM buffer
         self.framebuffer.buffer.fill(Rgb565::BLACK);
 
@@ -280,23 +295,33 @@ where
             }
         }
 
-        // Compare horizontal strips so movement in the list or progress bar
-        // does not retransmit the rest of the screen.
-        for (index, pixels) in self
-            .framebuffer
-            .buffer
-            .chunks(WIDTH * STRIP_HEIGHT)
-            .enumerate()
+        for (hash, pixels) in self
+            .staged_strips
+            .iter_mut()
+            .zip(self.framebuffer.buffer.chunks(WIDTH * STRIP_HEIGHT))
         {
-            let fingerprint = pixels.iter().fold(5381u64, |hash, pixel| {
+            *hash = pixels.iter().fold(5381u64, |hash, pixel| {
                 hash.wrapping_mul(33) ^ u64::from(pixel.into_storage())
             });
+        }
+        self.next_strip = 0;
+    }
+
+    fn flush(&mut self, mut budget: usize) -> bool {
+        while self.next_strip < STRIP_COUNT && budget != 0 {
+            let index = self.next_strip;
+            self.next_strip += 1;
+            let fingerprint = self.staged_strips[index];
             if self.sent_strips[index] == Some(fingerprint) {
                 continue;
             }
+            budget -= 1;
+            let top = index * STRIP_HEIGHT;
+            let bottom = (top + STRIP_HEIGHT).min(HEIGHT);
+            let pixels = &self.framebuffer.buffer[top * WIDTH..bottom * WIDTH];
             let area = Rectangle::new(
-                Point::new(0, (index * STRIP_HEIGHT) as i32),
-                Size::new(WIDTH as u32, (pixels.len() / WIDTH) as u32),
+                Point::new(0, top as i32),
+                Size::new(WIDTH as u32, (bottom - top) as u32),
             );
             if self
                 .display
@@ -306,8 +331,10 @@ where
                 self.sent_strips[index] = Some(fingerprint);
             } else {
                 self.sent_strips[index] = None;
+                info!("LCD transfer failed at row {}", top);
             }
         }
+        self.next_strip < STRIP_COUNT
     }
 }
 
@@ -440,13 +467,15 @@ fn main() -> ! {
     let spi: Spi<_, _, _, 8> = Spi::new(pac.SPI0, (mosi, sck)).init(
         &mut pac.RESETS,
         peripheral_hz,
-        32_000_000u32.Hz(),
+        12_000_000u32.Hz(),
         MODE_0,
     );
 
     let spi_device = ExclusiveDevice::new_no_delay(spi, cs).unwrap();
 
-    let di = SPIInterface::new(spi_device, dc);
+    // The display owns this scratch buffer for the lifetime of the player.
+    let panel_pixels = unsafe { &mut *core::ptr::addr_of_mut!(PANEL_PIXELS) };
+    let di = PanelSpi::new(spi_device, dc, panel_pixels);
 
     delay.delay_ms(100);
 
@@ -581,8 +610,11 @@ fn main() -> ! {
     #[allow(unused_mut)]
     let mut nav = NavState::new(library);
     #[cfg(feature = "bluetooth")]
-    if bluetooth.is_some() {
+    if let Some(bluetooth) = &mut bluetooth {
         nav.enable_bluetooth();
+        if let Some(menu) = &mut nav.bluetooth {
+            menu.restore_remembered(bluetooth.load_remembered());
+        }
     }
 
     let boot_ms = now_ms(&sd_timer);
@@ -596,6 +628,8 @@ fn main() -> ! {
     #[cfg(feature = "bluetooth")]
     let mut tick = 0u32;
     let mut last_render_ms = 0;
+    #[cfg(feature = "bluetooth")]
+    let mut playback_error: Option<(&'static str, mymuse_core::app::AudioState)> = None;
     #[cfg(feature = "bluetooth")]
     let _input_pins = (pin_up, pin_down, pin_left, pin_right, pin_mid);
     #[cfg(feature = "bluetooth")]
@@ -612,15 +646,18 @@ fn main() -> ! {
         });
 
         let now = now_ms(&sd_timer);
-        #[cfg(feature = "bluetooth")]
-        if let Err(error) = audio.refill() {
-            audio.stop();
-            app.now_playing = None;
-            info!("Playback: {}", error);
-        }
         let mut audio_state = audio.state();
-
         let mut needs_redraw = false;
+        #[cfg(feature = "bluetooth")]
+        {
+            if let Err(error) = audio.refill() {
+                audio.stop();
+                playback_error = Some((error, stopped_audio(audio_state)));
+                info!("Playback: {}", error);
+                needs_redraw = true;
+            }
+            audio_state = playback_error.map_or_else(|| audio.state(), |(_, state)| state);
+        }
 
         #[cfg(not(feature = "bluetooth"))]
         let mut next_input = || input.poll(now).map(|action| (action, now));
@@ -632,12 +669,26 @@ fn main() -> ! {
                 #[cfg(not(feature = "bluetooth"))]
                 audio.execute(intent);
                 #[cfg(feature = "bluetooth")]
-                if let Err(error) = audio.execute(intent) {
-                    audio.stop();
-                    app.now_playing = None;
-                    info!("Playback: {}", error);
+                {
+                    if matches!(intent, mymuse_core::app::PlaybackIntent::Play { .. }) {
+                        playback_error = None;
+                    }
+                    if playback_error.is_none() {
+                        if let Err(error) = audio.execute(intent) {
+                            audio.stop();
+                            playback_error = Some((error, stopped_audio(audio_state)));
+                            info!("Playback: {}", error);
+                        }
+                    }
                 }
-                audio_state = audio.state();
+                #[cfg(feature = "bluetooth")]
+                {
+                    audio_state = playback_error.map_or_else(|| audio.state(), |(_, state)| state);
+                }
+                #[cfg(not(feature = "bluetooth"))]
+                {
+                    audio_state = audio.state();
+                }
             }
 
             needs_redraw = true;
@@ -652,28 +703,50 @@ fn main() -> ! {
             #[cfg(not(feature = "bluetooth"))]
             audio.execute(intent);
             #[cfg(feature = "bluetooth")]
-            if let Err(error) = audio.execute(intent) {
-                audio.stop();
-                app.now_playing = None;
-                info!("Playback: {}", error);
+            {
+                if let Err(error) = audio.execute(intent) {
+                    audio.stop();
+                    playback_error = Some((error, stopped_audio(audio_state)));
+                    info!("Playback: {}", error);
+                }
+                audio_state = playback_error.map_or_else(|| audio.state(), |(_, state)| state);
             }
-            audio_state = audio.state();
+            #[cfg(not(feature = "bluetooth"))]
+            {
+                audio_state = audio.state();
+            }
             needs_redraw = true;
         }
 
         // Throttled rendering at ~20 FPS
-        if now.saturating_sub(last_render_ms) >= 50 {
+        if display.next_strip == STRIP_COUNT && now.saturating_sub(last_render_ms) >= 50 {
             needs_redraw = true;
         }
 
         if needs_redraw {
-            let frame = {
+            #[allow(unused_mut)]
+            let mut frame = {
                 let measure = |text: &str, size: u16| display.measure_text(text, size);
 
                 app.render(now, &audio_state, "00:00", &measure)
             };
 
-            display.present(&frame.cmds, &frame.art);
+            #[cfg(feature = "bluetooth")]
+            if let Some((error, _)) = playback_error {
+                frame
+                    .cmds
+                    .push(DrawCmd::rect(0, 178, WIDTH as u32, 17, 0xFF381717));
+                frame.cmds.push(DrawCmd::text(
+                    5,
+                    181,
+                    error,
+                    0xFFFFFFFF,
+                    10,
+                    5,
+                    WIDTH as i32 - 5,
+                ));
+            }
+            display.stage(&frame.cmds);
 
             last_render_ms = now;
         }
@@ -685,13 +758,21 @@ fn main() -> ! {
 
         #[cfg(feature = "bluetooth")]
         if tick % 100 == 0 {
+            let (gap_ms, dropped) = buffered_dpad::take_diagnostics();
+            if gap_ms >= 12 || dropped != 0 {
+                info!(
+                    "D-pad sampling: longest gap {} ms, {} dropped events",
+                    gap_ms, dropped
+                );
+            }
             let missing_frames = audio.take_underruns();
             if missing_frames != 0 {
                 info!("Playback buffer underrun: {} frames", missing_frames);
             }
         }
 
-        delay.delay_ms(10);
+        let display_pending = display.flush(STRIPS_PER_PASS);
+        delay.delay_ms(if display_pending { 1 } else { 5 });
     }
 }
 
@@ -730,3 +811,10 @@ mod wav_playback;
 #[cfg(feature = "bluetooth")]
 #[path = "buffered_dpad.rs"]
 mod buffered_dpad;
+
+#[cfg(feature = "bluetooth")]
+fn stopped_audio(mut audio: mymuse_core::app::AudioState) -> mymuse_core::app::AudioState {
+    audio.is_paused = true;
+    audio.is_empty = false;
+    audio
+}

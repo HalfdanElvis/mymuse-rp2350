@@ -249,7 +249,7 @@ pub fn draw_screen<F: Fn(&str, u16) -> f32>(state: &UiFrame, measure: &F) -> Vec
         SCREEN_W,
     ));
 
-    // BT / HP indicators
+    // Bluetooth and headphone indicators
     let bt_x = pct_x - 2 - STATUS_SLOT_W;
     let hp_x = bt_x - STATUS_SLOT_W;
     let bt_color = if state.bluetooth {
@@ -262,15 +262,33 @@ pub fn draw_screen<F: Fn(&str, u16) -> f32>(state: &UiFrame, measure: &F) -> Vec
     } else {
         theme.status_off
     };
-    cmds.push(DrawCmd::text(
-        bt_x,
-        status_text_y,
-        "BT",
-        bt_color,
-        STATUS_FONT,
-        0,
-        SCREEN_W,
-    ));
+    let icon_x = bt_x + 4;
+    let icon_y = (STATUS_H - 11) / 2;
+    // Bluetooth rune, drawn in pixels so the embedded font needs no icon glyph.
+    let rows = [
+        0b00010000u8,
+        0b00011000,
+        0b00010100,
+        0b10010010,
+        0b01010100,
+        0b00111000,
+        0b01010100,
+        0b10010010,
+        0b00010100,
+        0b00011000,
+        0b00010000,
+    ];
+    for (y, row) in rows.into_iter().enumerate() {
+        for x in 0..7 {
+            if row & (0x80 >> x) != 0 {
+                cmds.push(DrawCmd::rect(icon_x + x, icon_y + y as i32, 1, 1, bt_color));
+            }
+        }
+    }
+    if state.bluetooth {
+        cmds.push(DrawCmd::rect(icon_x - 2, icon_y + 5, 1, 1, bt_color));
+        cmds.push(DrawCmd::rect(icon_x + 8, icon_y + 5, 1, 1, bt_color));
+    }
     cmds.push(DrawCmd::text(
         hp_x,
         status_text_y,

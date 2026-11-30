@@ -9,6 +9,8 @@ Build with the Pico SDK and pico-examples checkouts used for the standalone A2DP
 Flash the printed `mymuse_bluetooth.uf2` through BOOT mode.
 With the headphones in pairing mode, open **Settings → Bluetooth**, select
 **Scan for devices**, wait for the scan to finish, and select the headphones.
+After the first successful connection, the device is saved to onboard flash.
+Select it below **Scan for devices** to reconnect after a reboot.
 After **Connected** appears, select **Play test tone**. The same row pauses it.
 **Disconnect** closes the connection. Test and connection logs go to USB serial.
 
